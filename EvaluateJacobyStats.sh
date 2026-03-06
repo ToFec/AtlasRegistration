@@ -15,13 +15,19 @@ fi
 
 gtvs=$(find $BASEDIR -type f -wholename '*/NRRD/HM*res.nrrd')
 # gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd')
+#gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd') # Frbg
+#gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'HM*res.nrrd') # TUM
+gtvs=$(find $BASEDIR -type d -name 'NRRD' -exec find {} -maxdepth 1 -type f -name 'HM*res.nrrd' \;)
 for gtv in $gtvs; do
   imgDir=$(dirname $gtv)
   filename=$(basename $gtv)
   echo $gtv
 
-  if [ ! -f "${imgDir}/BHFI_vtkMRMLLinearTransformNodeH12DofContourBased.txt" ]; then
-    #echo "rigid registration file does not exist"
+  #affineRegName="BHFI_vtkMRMLLinearTransformNodeH12Dof.h5" # Frbg
+  affineRegName="BHFI_vtkMRMLLinearTransformNodeH12DofContourBased.txt" # TUM
+
+  if [ ! -f "${imgDir}/${affineRegName}" ]; then
+    echo "rigid registration file ${imgDir}/${affineRegName}  does not exist"
     continue
   fi
 
