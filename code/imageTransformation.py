@@ -70,24 +70,23 @@ class Transformation(torch.nn.Module):
             )
         return sampledImage
 
-    def combineMeshesAndFlowField(self, meshes, flowField):
-        normVec0 = torch.nn.functional.normalize(meshes[:, :, -1, 0, 0] - meshes[:, :, 0, 0, 0])
-        normVec1 = torch.nn.functional.normalize(meshes[:, :, 0, -1, 0] - meshes[:, :, 0, 0, 0])
-        normVec2 = torch.nn.functional.normalize(meshes[:, :, 0, 0, -1] - meshes[:, :, 0, 0, 0])
-        orientationMatrices = torch.cat((normVec0, normVec1, normVec2), 1).reshape(-1, 3, 3)
-        orientationMatrix = torch.inverse(orientationMatrices)
+    def combineMeshesAndFlowField(self, meshes: torch.Tensor, flowField: torch.Tensor) -> torch.Tensor:
+        """
+        Compose atlas-normalized displacement with the mesh mapping to obtain a single sampling grid.
 
-        scaling = torch.zeros_like(orientationMatrix)
-        scaling[:, 0, 0] = torch.linalg.vector_norm(meshes[:, :, 0, 0, 0] - meshes[:, :, -1, 0, 0], dim=1) / 2.0
-        scaling[:, 1, 1] = torch.linalg.vector_norm(meshes[:, :, 0, 0, 0] - meshes[:, :, 0, -1, 0], dim=1) / 2.0
-        scaling[:, 2, 2] = torch.linalg.vector_norm(meshes[:, :, 0, 0, 0] - meshes[:, :, 0, 0, -1], dim=1) / 2.0
+        meshes:     (B, 3, X, Y, Z) subject image normalized index coordinates in [-1, 1]
+        flowField:  (B, 3, X, Y, Z) displacement in atlas normalized coordinates in [-1, 1]
 
-        combinedMatrix = torch.matmul(orientationMatrix, scaling)
+        Returns:
+            meshes + A · flowField, where A maps atlas-normalized basis vectors to subject
+            image normalized index vectors derived from the mesh.
+        """
+        # Columns of A are half the span along each axis because normalized coordinates span length 2.
+        vec_x = meshes[:, :, -1, 0, 0] - meshes[:, :, 0, 0, 0]
+        vec_y = meshes[:, :, 0, -1, 0] - meshes[:, :, 0, 0, 0]
+        vec_z = meshes[:, :, 0, 0, -1] - meshes[:, :, 0, 0, 0]
+        A = torch.stack((vec_x, vec_y, vec_z), dim=2) * 0.5  # (B, 3, 3)
 
-        tmp = torch.moveaxis(flowField, 1, -1)
-        a = tmp.reshape(tmp.shape[0], -1, 3)
-        c = torch.matmul(combinedMatrix, a.moveaxis(-1, -2))
-        c = c.moveaxis(-2, -1)
-        newField = c.reshape(tmp.shape).moveaxis(-1, 1)
-
-        return meshes + newField
+        # Transform atlas-normalized displacement into subject image normalized index coordinates.
+        delta = torch.einsum("bij,bjxyz->bixyz", A, flowField.to(meshes.dtype))  # (B, 3, X, Y, Z)
+        return meshes + delta
