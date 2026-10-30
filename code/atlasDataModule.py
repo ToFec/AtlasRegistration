@@ -177,9 +177,17 @@ class AtlasDataModule(pl.LightningDataModule):
                                 distnaceMapTensor = newDistanceMapTensor
                                 torch.save(distnaceMapTensor, distanceMapName)
                             else:
-                                logging.warn(
-                                    f"Repair of distance Map failed: {distanceMapName}"
+                                logging.warning(
+                                    f"Repair of distance Map failed: {distanceMapName}. Creating a new one."
                                 )
+                                sitkLabel = sitk.GetImageFromArray(labelImage.data.squeeze().swapaxes(0, -1))
+                                sitkLabel.CopyInformation(sitkImage)
+                                distnaceMapTensor = torch.from_numpy(
+                                    atlasUtils.createSignedDistanceMap(
+                                        sitkLabel, self.maxDistanceForDistanceMaps
+                                    ).swapaxes(1, -1)
+                                )
+                                torch.save(distnaceMapTensor, distanceMapName)
                 else:
                     sitkLabel = sitk.GetImageFromArray(labelImage.data.squeeze().swapaxes(0, -1))
                     sitkLabel.CopyInformation(sitkImage)
