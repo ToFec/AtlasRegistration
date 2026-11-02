@@ -10,7 +10,6 @@ from imageTransformation import Transformation
 import atlas_utils
 import torchio as tio
 import torch
-from losses import LossFactory
 import numpy as np
 import csv
 import SimpleITK as sitk
@@ -40,6 +39,9 @@ class PredictionEvaluationWriter(Callback):
         sampleMesh, _, _ = torch.load(meshName)
         sitkLabel = sitk.ReadImage(atlasLabelName, sitk.sitkInt64)
         self.atlasLabelImage = tio.LabelMap.from_sitk(sitkLabel)
+        self.atlasLabelValues = torch.unique(
+            self.atlasLabelImage[tio.DATA], sorted=True
+        ).cpu().tolist()
         imgShape = list(sampleMesh.shape)
         imgShape[0] = 1
         imgShape = [1] + imgShape
@@ -50,6 +52,21 @@ class PredictionEvaluationWriter(Callback):
         self.finalResultList = []
         self.header = None
         self.meshSpacing = config.getParam("registrationGridSpacing")
+
+    @torch.no_grad()
+    def _getAtlasLabelDscValues(self, reference, prediction):
+        """Compute evaluation-only Dice scores for every original atlas label."""
+        scores = torch.zeros(len(self.atlasLabelValues), dtype=torch.float32)
+
+        for index, label in enumerate(self.atlasLabelValues):
+            referenceMask = reference == label
+            predictionMask = prediction == label
+
+            intersection = (referenceMask & predictionMask).sum().float()
+            total = referenceMask.sum() + predictionMask.sum()
+            scores[index] = (2.0 * intersection / total.clamp_min(1)).cpu()
+
+        return scores
 
     def on_test_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         self.write_on_batch_end(trainer, pl_module, outputs, None, batch, batch_idx, dataloader_idx)
@@ -133,14 +150,18 @@ class PredictionEvaluationWriter(Callback):
         # warpedLabels = torch.argmax(warpedLabels, dim=1, keepdim=True)
         # warpedAtlasLabels = torch.argmax(warpedAtlasLabels, dim=1, keepdim=True)
 
-        diceLoss = LossFactory.lossMap["MultiClassSingleChannelDiceCalculator"]()
-
         for i in range(0, warpedAtlas.shape[0]):
             fileName = imageNames[i]
-            originalDscValues = diceLoss.getDscValues(sampledLabels[i, None, ...], atlasLabels[0, None, ...])
-            warpedLabelDscInAtlasSpace = diceLoss.getDscValues(warpedLabels[i, None, ...], atlasLabels[0, None, ...])
+            originalDscValues = self._getAtlasLabelDscValues(
+                sampledLabels[i, None, ...], atlasLabels[i, None, ...]
+            )
+            warpedLabelDscInAtlasSpace = self._getAtlasLabelDscValues(
+                warpedLabels[i, None, ...], atlasLabels[i, None, ...]
+            )
 
-            warpedLabelsInImgSpace = diceLoss.getDscValues(sampledLabels[i, None, ...], warpedAtlasLabels[0, None, ...])
+            warpedLabelsInImgSpace = self._getAtlasLabelDscValues(
+                sampledLabels[i, None, ...], warpedAtlasLabels[i, None, ...]
+            )
 
             jacobiDetNegFlow = atlas_utils.jacobianDeterminant(neg_flow[i, None, ...], flowFieldSpacing)
 
@@ -166,20 +187,13 @@ class PredictionEvaluationWriter(Callback):
                 ]
             )
 
-            if self.header == None:
+            if self.header is None:
                 self.header = (
-                    [
-                        "Case",
-                    ]
-                    + ["Original Dsc"] * originalDscValues.__len__()
-                    + ["Atlas Space Dsc"] * warpedLabelDscInAtlasSpace.__len__()
-                    + ["Img Space Dsc"] * warpedLabelsInImgSpace.__len__()
-                    + [
-                        "Img To Atlas FoF",
-                    ]
-                    + [
-                        "Atlas To Img FoF",
-                    ]
+                    ["Case"]
+                    + [f"Original Dsc Label {label:g}" for label in self.atlasLabelValues]
+                    + [f"Atlas Space Dsc Label {label:g}" for label in self.atlasLabelValues]
+                    + [f"Img Space Dsc Label {label:g}" for label in self.atlasLabelValues]
+                    + ["Img To Atlas FoF", "Atlas To Img FoF"]
                 )
 
             self.finalResultList.append(result)
