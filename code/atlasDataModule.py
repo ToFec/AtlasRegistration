@@ -41,12 +41,18 @@ class AtlasDataModule(pl.LightningDataModule):
         self.randomSplit = config.getParam("doRandomTrainValSetSplit")
         self.doAugmentation = config.getParam("doDataAugmentation")
         self.doNormalisation = config.getParam("doNormalisation")
-        self.initializeAtlasWithAverageImg = config.getParam("initializeAtlasWithAverageImg")
+        self.initializeAtlasWithAverageImg = config.getParam(
+            "initializeAtlasWithAverageImg"
+        )
         self.atlasDataToLoad = config.getParam("atlasImage")
         self.atlasLabelToLoad = config.getParam("atlasLabel")
         self.loadImagesAsDataType = config.getParam("loadImagesAsDataType")
-        self.useAtlasSpaceAsReferenceForMeshCreation = config.getParam("useAtlasSpaceAsReferenceForMeshCreation")
-        self.labelValueToDefineRegistrationCenter = config.getParam("labelValueToDefineRegistrationCenter")
+        self.useAtlasSpaceAsReferenceForMeshCreation = config.getParam(
+            "useAtlasSpaceAsReferenceForMeshCreation"
+        )
+        self.labelValueToDefineRegistrationCenter = config.getParam(
+            "labelValueToDefineRegistrationCenter"
+        )
 
         self.maxDistanceForDistanceMaps = config.getParam("maxDistanceForDistanceMaps")
 
@@ -57,9 +63,8 @@ class AtlasDataModule(pl.LightningDataModule):
             self.createDistanceMapFromlabel = True
         else:
             self.createDistanceMapFromlabel = False
-            
+
         self.repairDistanceMaps = True
-        
 
         self.registrationGridsize = config.getParam("registrationGridsize")
         self.registrationGridSpacing = config.getParam("registrationGridSpacing")
@@ -109,15 +114,22 @@ class AtlasDataModule(pl.LightningDataModule):
 
                 if os.path.exists(imageFileName):
                     labelFileName = None
-                    if self.labelFileNameColIdx > -1 and len(row) > self.labelFileNameColIdx:
+                    if (
+                        self.labelFileNameColIdx > -1
+                        and len(row) > self.labelFileNameColIdx
+                    ):
                         labelFileName = row[self.labelFileNameColIdx]
-                    subject = self.getSubject(imageFileName, labelFileName, transformationFileName)
+                    subject = self.getSubject(
+                        imageFileName, labelFileName, transformationFileName
+                    )
                     container.append(subject)
 
     def getSubject(self, imageFileName, labelFileName, transformationFileName=None):
         subject = None
         if os.path.exists(imageFileName):
-            sitkImage = sitk.ReadImage(imageFileName, sitk.GetPixelIDValueFromString(self.loadImagesAsDataType))
+            sitkImage = sitk.ReadImage(
+                imageFileName, sitk.GetPixelIDValueFromString(self.loadImagesAsDataType)
+            )
 
             subjectDict = {}
             if transformationFileName is not None:
@@ -147,52 +159,73 @@ class AtlasDataModule(pl.LightningDataModule):
                 ):
                     meshParamsMatch = True
 
-                if self.useAtlasSpaceAsReferenceForMeshCreation and self.atlasOrigin is not None:
+                if (
+                    self.useAtlasSpaceAsReferenceForMeshCreation
+                    and self.atlasOrigin is not None
+                ):
                     if (self.atlasOrigin != sampleMeshOrigin).all():
                         meshParamsMatch = False
 
             if not meshParamsMatch:
-                sampleMesh, sampleMeshOrigin = self.getSampleMesh(scalarImage, labelImage)
-                torch.save([sampleMesh, sampleMeshOrigin, self.registrationGridSpacing], meshName)
+                sampleMesh, sampleMeshOrigin = self.getSampleMesh(
+                    scalarImage, labelImage
+                )
+                torch.save(
+                    [sampleMesh, sampleMeshOrigin, self.registrationGridSpacing],
+                    meshName,
+                )
 
             if labelImage is None:
                 labelData = self._craeteLabelImage(scalarImage, sampleMesh)
-                labelImage = tio.LabelMap(tensor=labelData, affine=scalarImage["affine"])
+                labelImage = tio.LabelMap(
+                    tensor=labelData, affine=scalarImage["affine"]
+                )
 
             if self.createDistanceMapFromlabel:
                 distanceMapName = os.path.splitext(imageFileName)[0] + "distanceMap.pt"
                 if os.path.exists(distanceMapName) and meshParamsMatch:
                     distnaceMapTensor = torch.load(distanceMapName)
                     if self.repairDistanceMaps:
-                        lmFromDm = atlas_utils.convertDistanceMapToLabelMap(distnaceMapTensor)
+                        lmFromDm = atlas_utils.convertDistanceMapToLabelMap(
+                            distnaceMapTensor
+                        )
                         diff = torch.abs(lmFromDm - labelImage.data)
                         if torch.sum(diff) > 0.0:
                             diffMask = diff > 0.0
                             newDistanceMapTensor = torch.zeros_like(distnaceMapTensor)
-                            newDistanceMapTensor[diffMask] = distnaceMapTensor[diffMask] - 0.0001
-                            newDistanceMapTensor[~diffMask] = distnaceMapTensor[~diffMask]
-                            lmFromDmNew = atlas_utils.convertDistanceMapToLabelMap(newDistanceMapTensor)
-                            if torch.sum(torch.abs(lmFromDmNew - labelImage.data)) == 0.0:
-                                torch.save(distnaceMapTensor, os.path.splitext(imageFileName)[0] + "distanceMapBUP.pt")
+                            newDistanceMapTensor[diffMask] = (
+                                distnaceMapTensor[diffMask] - 0.0001
+                            )
+                            newDistanceMapTensor[~diffMask] = distnaceMapTensor[
+                                ~diffMask
+                            ]
+                            lmFromDmNew = atlas_utils.convertDistanceMapToLabelMap(
+                                newDistanceMapTensor
+                            )
+                            if (
+                                torch.sum(torch.abs(lmFromDmNew - labelImage.data))
+                                == 0.0
+                            ):
+                                torch.save(
+                                    distnaceMapTensor,
+                                    os.path.splitext(imageFileName)[0]
+                                    + "distanceMapBUP.pt",
+                                )
                                 distnaceMapTensor = newDistanceMapTensor
                                 torch.save(distnaceMapTensor, distanceMapName)
                             else:
-                                logging.warning(
-                                    f"Repair of distance Map failed: {distanceMapName}. Creating a new one."
+                                logging.warn(
+                                    f"Repair of distance Map failed: {distanceMapName}"
                                 )
-                                sitkLabel = sitk.GetImageFromArray(labelImage.data.squeeze().swapaxes(0, -1))
-                                sitkLabel.CopyInformation(sitkImage)
-                                distnaceMapTensor = torch.from_numpy(
-                                    atlasUtils.createSignedDistanceMap(
-                                        sitkLabel, self.maxDistanceForDistanceMaps
-                                    ).swapaxes(1, -1)
-                                )
-                                torch.save(distnaceMapTensor, distanceMapName)
                 else:
-                    sitkLabel = sitk.GetImageFromArray(labelImage.data.squeeze().swapaxes(0, -1))
+                    sitkLabel = sitk.GetImageFromArray(
+                        labelImage.data.squeeze().swapaxes(0, -1)
+                    )
                     sitkLabel.CopyInformation(sitkImage)
                     distnaceMapTensor = torch.from_numpy(
-                        atlasUtils.createSignedDistanceMap(sitkLabel, self.maxDistanceForDistanceMaps).swapaxes(1, -1)
+                        atlasUtils.createSignedDistanceMap(
+                            sitkLabel, self.maxDistanceForDistanceMaps
+                        ).swapaxes(1, -1)
                     )
                     torch.save(distnaceMapTensor, distanceMapName)
                 labelImage.data = distnaceMapTensor.to(torch.float32)
@@ -200,7 +233,9 @@ class AtlasDataModule(pl.LightningDataModule):
                 # for single channel loss functions:
                 # labelImage.data = labelImage.data.to(torch.float32)
                 # for multichannel loss functions:
-                newData = torch.nn.functional.one_hot(labelImage.data.squeeze()).movedim(-1, 0)
+                newData = torch.nn.functional.one_hot(
+                    labelImage.data.squeeze()
+                ).movedim(-1, 0)
                 labelImage.data = newData.to(torch.float32)
 
             subjectDict["label"] = labelImage
@@ -211,14 +246,29 @@ class AtlasDataModule(pl.LightningDataModule):
         return subject
 
     def getStandardSpaceToSubjectTransformMatrix(self, mesh):
-        normVec0 = torch.nn.functional.normalize((mesh[:, -1, 0, 0] - mesh[:, 0, 0, 0])[None, ...])
-        normVec1 = torch.nn.functional.normalize((mesh[:, 0, -1, 0] - mesh[:, 0, 0, 0])[None, ...])
-        normVec2 = torch.nn.functional.normalize((mesh[:, 0, 0, -1] - mesh[:, 0, 0, 0])[None, ...])
+        normVec0 = torch.nn.functional.normalize(
+            (mesh[:, -1, 0, 0] - mesh[:, 0, 0, 0])[None, ...]
+        )
+        normVec1 = torch.nn.functional.normalize(
+            (mesh[:, 0, -1, 0] - mesh[:, 0, 0, 0])[None, ...]
+        )
+        normVec2 = torch.nn.functional.normalize(
+            (mesh[:, 0, 0, -1] - mesh[:, 0, 0, 0])[None, ...]
+        )
         orientationMatrix = torch.inverse(torch.cat((normVec0, normVec1, normVec2)))
         scaling = torch.zeros_like(orientationMatrix)
-        scaling[0, 0] = torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, -1, 0, 0])[None, ...]) / 2.0
-        scaling[1, 1] = torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, 0, -1, 0])[None, ...]) / 2.0
-        scaling[2, 2] = torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, 0, 0, -1])[None, ...]) / 2.0
+        scaling[0, 0] = (
+            torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, -1, 0, 0])[None, ...])
+            / 2.0
+        )
+        scaling[1, 1] = (
+            torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, 0, -1, 0])[None, ...])
+            / 2.0
+        )
+        scaling[2, 2] = (
+            torch.linalg.vector_norm((mesh[:, 0, 0, 0] - mesh[:, 0, 0, -1])[None, ...])
+            / 2.0
+        )
         combinedMatrix = torch.matmul(orientationMatrix, scaling)
         return combinedMatrix
 
@@ -239,7 +289,10 @@ class AtlasDataModule(pl.LightningDataModule):
         labelData[:, meshCeil[0, :], meshCeil[1, :], meshCeil[2, :]] = 1.0
         labelData = labelData.unsqueeze(0)
         labelData = torch.nn.functional.conv3d(
-            labelData, weight=torch.ones([1, 1, 3, 3, 3], dtype=labelData.dtype), stride=1, padding=1
+            labelData,
+            weight=torch.ones([1, 1, 3, 3, 3], dtype=labelData.dtype),
+            stride=1,
+            padding=1,
         )
         labelData = labelData.squeeze(0)
         labelData[labelData < 14] = 0
@@ -257,7 +310,9 @@ class AtlasDataModule(pl.LightningDataModule):
         if self.doAugmentation:
             augment = tio.Compose(
                 [
-                    tio.RandomAffine(scales=(0.9, 1.1), translation=(4, 4, 4), degrees=15, p=0.3),
+                    tio.RandomAffine(
+                        scales=(0.9, 1.1), translation=(4, 4, 4), degrees=15, p=0.3
+                    ),
                     tio.RandomFlip(axes=("LR"), p=0.3),
                 ]
             )
@@ -290,7 +345,11 @@ class AtlasDataModule(pl.LightningDataModule):
             transformer = Transformation(imgShape)
             avgImg = torch.zeros(imgShape)
             for train_subject in self.train_subjects:
-                tmpImg = train_subject["image"][tio.DATA].unsqueeze(0).type(torch.FloatTensor)
+                tmpImg = (
+                    train_subject["image"][tio.DATA]
+                    .unsqueeze(0)
+                    .type(torch.FloatTensor)
+                )
                 tmpMesh = train_subject["samplingMesh"].unsqueeze(0)
                 sampledData = transformer.sampleImage(tmpImg, tmpMesh)
                 avgImg = avgImg + sampledData
@@ -307,12 +366,16 @@ class AtlasDataModule(pl.LightningDataModule):
             transformer = Transformation(imgShape)
 
             tmpImg = subject["image"][tio.DATA].unsqueeze(0).type(torch.FloatTensor)
-            sampledData = transformer.sampleImage(tmpImg, subject["samplingMesh"].unsqueeze(0))
+            sampledData = transformer.sampleImage(
+                tmpImg, subject["samplingMesh"].unsqueeze(0)
+            )
 
             if self.atlasLabelToLoad is not None:
                 labels = subject["label"][tio.DATA]
                 atlasLabel = transformer.sampleImage(
-                    labels.unsqueeze(0), subject["samplingMesh"].unsqueeze(0), interpolationType="nearest"
+                    labels.unsqueeze(0),
+                    subject["samplingMesh"].unsqueeze(0),
+                    interpolationType="nearest",
                 )[0]
 
             self.atlasImage = sampledData[0]
@@ -320,7 +383,9 @@ class AtlasDataModule(pl.LightningDataModule):
             self.atlasMesh = transformer.identityTransform
         else:
             subject = self.train_subjects[0]
-            imgData = subject["image"][tio.DATA].detach().clone().type(torch.FloatTensor)
+            imgData = (
+                subject["image"][tio.DATA].detach().clone().type(torch.FloatTensor)
+            )
             imgShape = list(subject["samplingMesh"].shape)
             imgShape[0] = 1
             imgShape = [1] + imgShape
@@ -330,10 +395,14 @@ class AtlasDataModule(pl.LightningDataModule):
 
             self.atlasMesh = subject["samplingMesh"].detach().clone()
             atlasLabel = transformer.sampleImage(
-                labels.unsqueeze(0), self.atlasMesh.unsqueeze(0), interpolationType="nearest"
+                labels.unsqueeze(0),
+                self.atlasMesh.unsqueeze(0),
+                interpolationType="nearest",
             )[0]
 
-            sampledData = transformer.sampleImage(imgData.unsqueeze(0), self.atlasMesh.unsqueeze(0))
+            sampledData = transformer.sampleImage(
+                imgData.unsqueeze(0), self.atlasMesh.unsqueeze(0)
+            )
             self.atlasImage = sampledData[0]
             self.atlasOrigin = subject["meshOrigin"].detach().clone()
 
@@ -341,7 +410,10 @@ class AtlasDataModule(pl.LightningDataModule):
             atlasLabel = self._craeteLabelImageData(self.atlasImage, self.atlasMesh)
         if self.doNormalisation:
             subject = tio.Subject(
-                {"label": tio.LabelMap(tensor=atlasLabel), "image": tio.ScalarImage(tensor=self.atlasImage)}
+                {
+                    "label": tio.LabelMap(tensor=atlasLabel),
+                    "image": tio.ScalarImage(tensor=self.atlasImage),
+                }
             )
             transform = tio.ZNormalization()  # (masking_method="label")
             normalizedAtlasSubject = transform(subject)
@@ -354,23 +426,33 @@ class AtlasDataModule(pl.LightningDataModule):
     def getSampleMesh(self, scalarImage, labelImage):
         sitkScalarImage = scalarImage.as_sitk()
 
-        if self.useAtlasSpaceAsReferenceForMeshCreation and self.atlasOrigin is not None:
+        if (
+            self.useAtlasSpaceAsReferenceForMeshCreation
+            and self.atlasOrigin is not None
+        ):
             gridOrigin = self.atlasOrigin
         else:
             if labelImage:
                 sitkLabelImage = labelImage.as_sitk()
                 label_statistic = sitk.LabelIntensityStatisticsImageFilter()
                 if self.labelValueToDefineRegistrationCenter is not None:
-                    label_statistic.Execute(sitkLabelImage == self.labelValueToDefineRegistrationCenter, sitkLabelImage)
+                    label_statistic.Execute(
+                        sitkLabelImage == self.labelValueToDefineRegistrationCenter,
+                        sitkLabelImage,
+                    )
                 else:
-                    label_statistic.Execute(sitkLabelImage > 0, sitkLabelImage) 
+                    label_statistic.Execute(sitkLabelImage > 0, sitkLabelImage)
                 centerPoint = label_statistic.GetCentroid(1)
             else:
                 centerPoint = sitkScalarImage.TransformContinuousIndexToPhysicalPoint(
                     np.asarray(sitkScalarImage.GetSize()) / 2.0
                 )
             gridOrigin = torch.Tensor(
-                centerPoint - (np.multiply(self.registrationGridsize, self.registrationGridSpacing) / 2.0)
+                centerPoint
+                - (
+                    np.multiply(self.registrationGridsize, self.registrationGridSpacing)
+                    / 2.0
+                )
             )
 
         imgSize = torch.asarray(sitkScalarImage.GetSize())
