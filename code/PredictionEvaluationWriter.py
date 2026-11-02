@@ -55,16 +55,24 @@ class PredictionEvaluationWriter(Callback):
 
     @torch.no_grad()
     def _getAtlasLabelDscValues(self, reference, prediction):
-        """Compute evaluation-only Dice scores for every original atlas label."""
-        scores = torch.zeros(len(self.atlasLabelValues), dtype=torch.float32)
+        """Compute evaluation-only Dice scores, using NaN if either input lacks a label."""
+        scores = torch.full(
+            (len(self.atlasLabelValues),), float("nan"), dtype=torch.float32
+        )
 
         for index, label in enumerate(self.atlasLabelValues):
             referenceMask = reference == label
             predictionMask = prediction == label
 
+            referenceCount = referenceMask.sum()
+            predictionCount = predictionMask.sum()
+
+            if referenceCount.item() == 0 or predictionCount.item() == 0:
+                continue
+
             intersection = (referenceMask & predictionMask).sum().float()
-            total = referenceMask.sum() + predictionMask.sum()
-            scores[index] = (2.0 * intersection / total.clamp_min(1)).cpu()
+            total = referenceCount + predictionCount
+            scores[index] = (2.0 * intersection / total).cpu()
 
         return scores
 
