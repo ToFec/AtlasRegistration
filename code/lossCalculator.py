@@ -3,6 +3,7 @@ Created on Apr 28, 2023
 
 @author: fechter
 """
+
 from losses import LossFactory
 from imageTransformation import Transformation
 import torch
@@ -19,9 +20,13 @@ class LossCalculator:
         if labelSimilarityFactor is not None:
             self.lossWrapper.setLossFactor("labelSimilarityLoss", labelSimilarityFactor)
 
-        labelSimilarityFactorAtlasSpace = config.getParam("labelSimilarityFactorAtlasSpace")
+        labelSimilarityFactorAtlasSpace = config.getParam(
+            "labelSimilarityFactorAtlasSpace"
+        )
         if labelSimilarityFactorAtlasSpace is not None:
-            self.lossWrapper.setLossFactor("labelSimilarityLossAtlasSpace", labelSimilarityFactorAtlasSpace)
+            self.lossWrapper.setLossFactor(
+                "labelSimilarityLossAtlasSpace", labelSimilarityFactorAtlasSpace
+            )
 
         sim_factor = config.getParam("similarityFactor")
         if sim_factor is not None and sim_factor != 0.0:
@@ -49,7 +54,9 @@ class LossCalculator:
             if regularizationLossName is None:
                 regularizationLossName = "BendingEnergy"
             lossMultiplier = config.getParam("regularizationLossMultiplier")
-            self.regularizationLoss = LossFactory.lossMap[regularizationLossName](loss_mult=lossMultiplier)
+            self.regularizationLoss = LossFactory.lossMap[regularizationLossName](
+                loss_mult=lossMultiplier
+            )
             self.lossWrapper.setLossFactor("reg_loss", reg_factor)
         else:
             self.regularizationLoss = LossFactory.lossMap["Dummy"]()
@@ -60,15 +67,21 @@ class LossCalculator:
 
         imageSpaceLabelSimFactor = config.getParam("imageSpaceLabelSimFactor")
         if imageSpaceLabelSimFactor is not None:
-            self.lossWrapper.setLossFactor("imgSpaceLabelLoss", imageSpaceLabelSimFactor)
+            self.lossWrapper.setLossFactor(
+                "imgSpaceLabelLoss", imageSpaceLabelSimFactor
+            )
 
         atlasPairSimilarityFactor = config.getParam("atlasPairSimFactor")
         if atlasPairSimilarityFactor is not None:
-            self.lossWrapper.setLossFactor("atlas_pair_sim_loss", atlasPairSimilarityFactor)
+            self.lossWrapper.setLossFactor(
+                "atlas_pair_sim_loss", atlasPairSimilarityFactor
+            )
 
         atlasSpaceLabelSimFactor = config.getParam("atlasSpaceLabelSimFactor")
         if atlasSpaceLabelSimFactor is not None:
-            self.lossWrapper.setLossFactor("atlasSpaceLabelLoss", atlasSpaceLabelSimFactor)
+            self.lossWrapper.setLossFactor(
+                "atlasSpaceLabelLoss", atlasSpaceLabelSimFactor
+            )
 
         smooth_factor = config.getParam("smoothingFactor")
         if smooth_factor is not None and smooth_factor != 0.0:
@@ -77,31 +90,51 @@ class LossCalculator:
         else:
             self.smoothLoss = LossFactory.lossMap["Dummy"]
 
-        defFieldInverseConsistencyLossFactor = config.getParam("defDieldInverseConsistencyLossFactor")
+        defFieldInverseConsistencyLossFactor = config.getParam(
+            "defDieldInverseConsistencyLossFactor"
+        )
         if defFieldInverseConsistencyLossFactor is not None:
-            self.lossWrapper.setLossFactor("defFieldInverseConsistencyLoss", defFieldInverseConsistencyLossFactor)
+            self.lossWrapper.setLossFactor(
+                "defFieldInverseConsistencyLoss", defFieldInverseConsistencyLossFactor
+            )
             # self.defFieldInverseConsistencyLoss = LossFactory.lossMap["Dummy"]()
         # else:
-        self.defFieldInverseConsistencyLoss = LossFactory.lossMap["MissingCorrespondences"](self.transformer)
+        self.defFieldInverseConsistencyLoss = LossFactory.lossMap[
+            "MissingCorrespondences"
+        ](self.transformer)
 
         jacobianLossFactor = config.getParam("jacobianLossFactor")
         if jacobianLossFactor is not None:
             self.lossWrapper.setLossFactor("jacobianLoss", jacobianLossFactor)
         registrationGridsize = config.getParam("registrationGridsize")
-        self.defFieldJacobianLoss = LossFactory.lossMap["JacobianLoss"](registrationGridsize)
+        self.defFieldJacobianLoss = LossFactory.lossMap["JacobianLoss"](
+            registrationGridsize
+        )
 
         maximalDistanceForDitanceMaps = None
-        if config.getParam("convertToDistanceMaps") is not None and config.getParam("convertToDistanceMaps"):
-            maximalDistanceForDitanceMaps = config.getParam("maxDistanceForDistanceMaps")
+        if config.getParam("convertToDistanceMaps") is not None and config.getParam(
+            "convertToDistanceMaps"
+        ):
+            maximalDistanceForDitanceMaps = config.getParam(
+                "maxDistanceForDistanceMaps"
+            )
         volumePreservationLossFactor = config.getParam("volumePreservationLossFactor")
         if volumePreservationLossFactor is not None:
-            self.lossWrapper.setLossFactor("volumePreservationLoss", volumePreservationLossFactor)
+            self.lossWrapper.setLossFactor(
+                "volumePreservationLoss", volumePreservationLossFactor
+            )
         self.volumePreservationLoss = LossFactory.lossMap["VolumePreservationLoss"](
             registrationGridsize, maximalDistanceForDitanceMaps
         )
 
     def _getDefomredImages(
-        self, posDeformationField, neg_flow, images, meshes, paddMode="border", interpolationType="bilinear"
+        self,
+        posDeformationField,
+        neg_flow,
+        images,
+        meshes,
+        paddMode="border",
+        interpolationType="bilinear",
     ):
         if isinstance(images, list):
             sec_src_imgs = images[::-1]
@@ -109,9 +142,14 @@ class LossCalculator:
             sec_src_imgs = torch.flip(images, dims=[0])
         negFlowAndMesh = self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
         secNegFlowAndMesh = torch.flip(negFlowAndMesh, dims=[0])
-        transforemdImageMeshToOtherImageSpace = self.transformer.sampleImage(secNegFlowAndMesh, posDeformationField)
+        transforemdImageMeshToOtherImageSpace = self.transformer.sampleImage(
+            secNegFlowAndMesh, posDeformationField
+        )
         return self.transformer.sampleImage(
-            sec_src_imgs, transforemdImageMeshToOtherImageSpace, paddMode=paddMode, interpolationType=interpolationType
+            sec_src_imgs,
+            transforemdImageMeshToOtherImageSpace,
+            paddMode=paddMode,
+            interpolationType=interpolationType,
         )
 
     def _getDiceloss(self, label0, label1, mask=None):
@@ -126,32 +164,54 @@ class LossCalculator:
         lossValues = self.getLosses()
         return sum(lossValues)
 
-    def calculateLoss(self, pos_flow, neg_flow, images, meshes, atlasImages, atlasMeshes, atlasLabels, labels):
+    def calculateLoss(
+        self,
+        pos_flow,
+        neg_flow,
+        images,
+        meshes,
+        atlasImages,
+        atlasMeshes,
+        atlasLabels,
+        labels,
+    ):
         # posDeformationField = self.transformer.getDeformationField(pos_flow)
         # deformedAtlasMeshes = self.transformer(atlasMeshes, posDeformationField)
         # deformedAtlas = self.transformer.sampleImage(atlasImages, deformedAtlasMeshes)
 
-        posDeformationFieldAtlas = self.transformer.combineMeshesAndFlowField(atlasMeshes, pos_flow)
+        posDeformationFieldAtlas = self.transformer.combineMeshesAndFlowField(
+            atlasMeshes, pos_flow
+        )
         posDeformationField = self.transformer.getDeformationField(pos_flow)
         negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(
             meshes, neg_flow
         )  # self.transformer.getDeformationField(neg_flow)
 
-        warpedAtlas = self.transformer.sampleImage(atlasImages, posDeformationFieldAtlas)
-        warpedAtlasLabels = self.transformer.sampleImage(atlasLabels, posDeformationFieldAtlas)
+        warpedAtlas = self.transformer.sampleImage(
+            atlasImages, posDeformationFieldAtlas
+        )
+        warpedAtlasLabels = self.transformer.sampleImage(
+            atlasLabels, posDeformationFieldAtlas
+        )
         warpedLabels = self.transformer.sampleImage(labels, negDeformationFieldImages)
         warpedImages = self.transformer.sampleImage(images, negDeformationFieldImages)
 
-        deformedImages = self._getDefomredImages(posDeformationField, neg_flow, images, meshes)
-        deformedLabels = self._getDefomredImages(posDeformationField, neg_flow, labels, meshes)
+        deformedImages = self._getDefomredImages(
+            posDeformationField, neg_flow, images, meshes
+        )
+        deformedLabels = self._getDefomredImages(
+            posDeformationField, neg_flow, labels, meshes
+        )
 
         sampledImages = self.transformer.sampleImage(images, meshes)
-        sampledLabels = self.transformer.sampleImage(labels, meshes, interpolationType="nearest")
+        sampledLabels = self.transformer.sampleImage(
+            labels, meshes, interpolationType="nearest"
+        )
 
         self.lossWrapper.setLoss("reg_loss", self.regularizationLoss(pos_flow))
 
         deviationFroMeanJacobyMask = None
-        #if self.lossWrapper.lossFactors["volumePreservationLoss"] != 0.0:
+        # if self.lossWrapper.lossFactors["volumePreservationLoss"] != 0.0:
         #    deviationFroMeanJacobyMask = self.volumePreservationLoss.getDeviationFromMeanJacobyMask(
         #        pos_flow.detach(), atlasLabels
         #    )
@@ -165,31 +225,47 @@ class LossCalculator:
             deviationFroMeanJacobyMask = 1.0 - deviationFroMeanJacobyMask.detach()
 
         self.lossWrapper.setLoss(
-            "sim_loss", self._getImageSpaceSimilarityLoss(warpedAtlas, sampledImages, deviationFroMeanJacobyMask)
+            "sim_loss",
+            self._getImageSpaceSimilarityLoss(
+                warpedAtlas, sampledImages, deviationFroMeanJacobyMask
+            ),
         )
 
         self.lossWrapper.setLoss(
-            "labelSimilarityLoss", self._getDiceloss(sampledLabels, warpedAtlasLabels, deviationFroMeanJacobyMask)
+            "labelSimilarityLoss",
+            self._getDiceloss(
+                sampledLabels, warpedAtlasLabels, deviationFroMeanJacobyMask
+            ),
         )
 
         self.lossWrapper.setLoss(
-            "labelSimilarityLossAtlasSpace", self._getDiceloss(atlasLabels, warpedLabels, deviationFroMeanJacobyMask)
+            "labelSimilarityLossAtlasSpace",
+            self._getDiceloss(atlasLabels, warpedLabels, deviationFroMeanJacobyMask),
         )
 
         self.lossWrapper.setLoss(
             "pair_sim_loss",
-            self._getImageSpaceSimilarityLoss(deformedImages, sampledImages, deviationFroMeanJacobyMask),
+            self._getImageSpaceSimilarityLoss(
+                deformedImages, sampledImages, deviationFroMeanJacobyMask
+            ),
         )
 
         self.lossWrapper.setLoss(
-            "imgSpaceLabelLoss", self._getDiceloss(sampledLabels, deformedLabels, deviationFroMeanJacobyMask)
+            "imgSpaceLabelLoss",
+            self._getDiceloss(
+                sampledLabels, deformedLabels, deviationFroMeanJacobyMask
+            ),
         )
 
         batch_size = meshes.shape[0]
         if (batch_size % 2) == 0:
             if deviationFroMeanJacobyMask is not None:
-                deviationFroMeanJacobyMaskSubMaskEnd = deviationFroMeanJacobyMask[int(batch_size / 2) :]
-                deviationFroMeanJacobyMaskSubMaskStart = deviationFroMeanJacobyMask[: int(batch_size / 2)]
+                deviationFroMeanJacobyMaskSubMaskEnd = deviationFroMeanJacobyMask[
+                    int(batch_size / 2) :
+                ]
+                deviationFroMeanJacobyMaskSubMaskStart = deviationFroMeanJacobyMask[
+                    : int(batch_size / 2)
+                ]
             else:
                 deviationFroMeanJacobyMaskSubMaskEnd = None
                 deviationFroMeanJacobyMaskSubMaskStart = None
@@ -212,14 +288,17 @@ class LossCalculator:
             )
         else:
             self.lossWrapper.setLoss(
-                "atlas_pair_sim_loss", torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss"))
+                "atlas_pair_sim_loss",
+                torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss")),
             )
             self.lossWrapper.setLoss(
-                "atlasSpaceLabelLoss", torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss"))
+                "atlasSpaceLabelLoss",
+                torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss")),
             )
 
         self.lossWrapper.setLoss(
-            "defFieldInverseConsistencyLoss", self.defFieldInverseConsistencyLoss(pos_flow, neg_flow)
+            "defFieldInverseConsistencyLoss",
+            self.defFieldInverseConsistencyLoss(pos_flow, neg_flow),
         )
 
         self.lossWrapper.setLoss("jacobianLoss", self.defFieldJacobianLoss(pos_flow))
@@ -228,16 +307,24 @@ class LossCalculator:
         return self.lossWrapper
 
     def getDiceLosses(self, pos_flow, neg_flow, labels, meshes):
-        sampledLabels = self.transformer.sampleImage(labels, meshes, interpolationType="nearest")
+        sampledLabels = self.transformer.sampleImage(
+            labels, meshes, interpolationType="nearest"
+        )
 
         posDeformationField = self.transformer.getDeformationField(pos_flow)
-        negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
+        negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(
+            meshes, neg_flow
+        )
 
-        deformedLabels = self._getDefomredImages(posDeformationField, neg_flow, labels, meshes)
+        deformedLabels = self._getDefomredImages(
+            posDeformationField, neg_flow, labels, meshes
+        )
         imgSpaceDiceloss = self._getDiceloss(deformedLabels, sampledLabels)
 
         warpedLabels = self.transformer.sampleImage(labels, negDeformationFieldImages)
         batch_size = labels.shape[0]
-        atlasSpaceDiceLoss = self._getDiceloss(warpedLabels[: int(batch_size / 2)], warpedLabels[int(batch_size / 2) :])
+        atlasSpaceDiceLoss = self._getDiceloss(
+            warpedLabels[: int(batch_size / 2)], warpedLabels[int(batch_size / 2) :]
+        )
 
         return imgSpaceDiceloss, atlasSpaceDiceLoss
