@@ -100,7 +100,12 @@ def main(argv=None):
     parser.add_argument(
         "fields", nargs="+", help="Input vector displacement field files."
     )
-    parser.add_argument("-o", "--output", required=True, help="Output CSV file.")
+    parser.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Output CSV file; append results if it already exists.",
+    )
     parser.add_argument(
         "--delimiter", default=";", help="CSV delimiter (default: ';')."
     )
@@ -168,11 +173,28 @@ def main(argv=None):
             parser.exit(1, f"Error processing {path}: {exc}\n")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", newline="", encoding="utf-8") as output:
+    fieldnames = list(rows[0])
+    has_existing_results = output_path.exists() and output_path.stat().st_size > 0
+
+    if has_existing_results:
+        with output_path.open("r", newline="", encoding="utf-8") as existing:
+            existing_header = next(
+                csv.reader(existing, delimiter=args.delimiter), None
+            )
+        if existing_header != fieldnames:
+            parser.exit(
+                1,
+                f"Cannot append to {output_path}: CSV header does not match. "
+                "Use the same delimiter and --jacobian-dir setting as before, "
+                "or choose a different output file.\n",
+            )
+
+    with output_path.open("a", newline="", encoding="utf-8") as output:
         writer = csv.DictWriter(
-            output, fieldnames=list(rows[0]), delimiter=args.delimiter
+            output, fieldnames=fieldnames, delimiter=args.delimiter
         )
-        writer.writeheader()
+        if not has_existing_results:
+            writer.writeheader()
         writer.writerows(rows)
 
     return 0
