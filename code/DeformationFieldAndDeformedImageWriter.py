@@ -3,6 +3,7 @@ Created on Jul 10, 2023
 
 @author: fechter
 """
+
 from pytorch_lightning.callbacks import Callback
 import os
 
@@ -37,7 +38,9 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         imgShape = [1] + imgShape
         transformer = Transformation(imgShape)
         tmpImg = self.atlasLabelImage[tio.DATA].unsqueeze(0).type(torch.FloatTensor)
-        self.atlasLabelImage = transformer.sampleImage(tmpImg, sampleMesh.unsqueeze(0), interpolationType="nearest")
+        self.atlasLabelImage = transformer.sampleImage(
+            tmpImg, sampleMesh.unsqueeze(0), interpolationType="nearest"
+        )
 
         self.isStageTypePredict = isStageTypePredict
 
@@ -48,22 +51,43 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         else:
             self.fileType = _fileType
 
-        self.maximalDistanceForDitanceMaps = config.getParam("maxDistanceForDistanceMaps")
+        self.maximalDistanceForDitanceMaps = config.getParam(
+            "maxDistanceForDistanceMaps"
+        )
         self.registrationGridsize = config.getParam("registrationGridsize")
 
-    def on_test_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
-        self.write_on_batch_end(trainer, pl_module, outputs, None, batch, batch_idx, dataloader_idx)
+    def on_test_batch_end(
+        self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0
+    ):
+        self.write_on_batch_end(
+            trainer, pl_module, outputs, None, batch, batch_idx, dataloader_idx
+        )
 
-    def on_predict_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
-        self.write_on_batch_end(trainer, pl_module, outputs, None, batch, batch_idx, dataloader_idx)
+    def on_predict_batch_end(
+        self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0
+    ):
+        self.write_on_batch_end(
+            trainer, pl_module, outputs, None, batch, batch_idx, dataloader_idx
+        )
 
-    def write_on_batch_end(self, trainer, pl_module, prediction, batch_indices, batch, batch_idx, dataloader_idx):
+    def write_on_batch_end(
+        self,
+        trainer,
+        pl_module,
+        prediction,
+        batch_indices,
+        batch,
+        batch_idx,
+        dataloader_idx,
+    ):
         images, meshes, labels = pl_module.prepare_batch(batch)
 
         atlasImages = pl_module.getInputAtlasImage(meshes.shape[0])
         # atlasMeshes = pl_module.getInputAtlasMesh(images.shape[0])
         atlasLabels = pl_module.getInputAtlasLabel(meshes.shape[0])
-        loadedAtlasLabels = self.atlasLabelImage.data.expand(meshes.shape[0], -1, -1, -1, -1).to(meshes.device)
+        loadedAtlasLabels = self.atlasLabelImage.data.expand(
+            meshes.shape[0], -1, -1, -1, -1
+        ).to(meshes.device)
 
         loadedLabels = []
         for labelIdx in range(len(batch["labelPath"])):
@@ -75,7 +99,11 @@ class DeformationFieldAndDeformedImageWriter(Callback):
             # if transformationFileName is not None:
             #     transform = sitk.ReadTransform(transformationFileName)
             #     atlasUtils.applyRigidRegistrationToImgHeader(sitkLabel, transform)
-            loadedLabels.append(tio.LabelMap.from_sitk(sitkLabel).data.to(torch.float32).to(meshes.device))
+            loadedLabels.append(
+                tio.LabelMap.from_sitk(sitkLabel)
+                .data.to(torch.float32)
+                .to(meshes.device)
+            )
 
         distanceMapsImg = None
         distanceMapsAtlas = None
@@ -85,7 +113,9 @@ class DeformationFieldAndDeformedImageWriter(Callback):
             distanceMapsAtlas = atlasLabels.cpu()
 
         sampledImages = self.transformer.sampleImage(images, meshes)
-        sampledLabels = self.transformer.sampleImage(loadedLabels, meshes, interpolationType="nearest")
+        sampledLabels = self.transformer.sampleImage(
+            loadedLabels, meshes, interpolationType="nearest"
+        )
 
         pos_flow = prediction[0]
         neg_flow = prediction[1]
@@ -93,10 +123,18 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         imageNames = batch["imagePath"]
         atlasOrigin = pl_module.atlasOrigin.tolist()
 
-        negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
-        warpedImages = self.transformer.sampleImage(images, negDeformationFieldImages).cpu()
+        negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(
+            meshes, neg_flow
+        )
+        warpedImages = self.transformer.sampleImage(
+            images, negDeformationFieldImages
+        ).cpu()
+        # labels = atlas_utils.convertDistanceMapToLabelMap(labels)
         warpedLabels = self.transformer.sampleImage(
-            labels, negDeformationFieldImages, paddMode="zeros", interpolationType="nearest"
+            loadedLabels,
+            negDeformationFieldImages,
+            paddMode="zeros",
+            interpolationType="nearest",
         )
         warpedLabels = warpedLabels.cpu()
 
@@ -111,9 +149,13 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         #     pos_flow, neg_flow, self.transformer
         # )
 
-        volumePreservationLoss = VolumePreservationLoss(self.registrationGridsize, self.maximalDistanceForDitanceMaps)
-        deviationFroMeanJacobyMask = volumePreservationLoss.getDeviationFromMeanJacobyMask(
-            pos_flow.detach(), atlasLabels
+        volumePreservationLoss = VolumePreservationLoss(
+            self.registrationGridsize, self.maximalDistanceForDitanceMaps
+        )
+        deviationFroMeanJacobyMask = (
+            volumePreservationLoss.getDeviationFromMeanJacobyMask(
+                pos_flow.detach(), atlasLabels
+            )
         )
         deviationFroMeanJacobyMask = 1.0 - deviationFroMeanJacobyMask.detach()
 
@@ -140,22 +182,29 @@ class DeformationFieldAndDeformedImageWriter(Callback):
                     distanceMapChannel = distanceMapChannel.cpu()
                     atlas_utils.saveImageTensor(
                         distanceMapChannel[0, None, ...],
-                        os.path.join(self.output_dir, "AtlasDistanceMapChannel" + str(channel) + self.fileType),
+                        os.path.join(
+                            self.output_dir,
+                            "AtlasDistanceMapChannel" + str(channel) + self.fileType,
+                        ),
                         atlasOrigin,
                         self.meshSpacing,
                         self.meshDir,
                     )
-        
+
         for i in range(0, sampledImages.shape[0]):
             if self.isStageTypePredict:
                 self.output_dir = os.path.dirname(imageNames[i])
                 fileBaseName = ""
             else:
                 fileBaseName = os.path.splitext(os.path.basename(imageNames[i]))[0]
-                if os.path.exists(os.path.join(self.output_dir, fileBaseName + self.fileType)):
+                if os.path.exists(
+                    os.path.join(self.output_dir, fileBaseName + self.fileType)
+                ):
                     fileIdx = 0
                     fileBaseNameBUP = fileBaseName + str(fileIdx)
-                    while os.path.exists(os.path.join(self.output_dir, fileBaseNameBUP + self.fileType)):
+                    while os.path.exists(
+                        os.path.join(self.output_dir, fileBaseNameBUP + self.fileType)
+                    ):
                         fileIdx = fileIdx + 1
                         fileBaseNameBUP = fileBaseName + str(fileIdx)
                     fileBaseName = fileBaseNameBUP
@@ -174,10 +223,18 @@ class DeformationFieldAndDeformedImageWriter(Callback):
                 if distanceMapsImg is not None:
                     currDistanceMaps = distanceMapsImg[i, None, ...]
                     for channel in range(0, currDistanceMaps.shape[1]):
-                        distanceMapChannel = currDistanceMaps[0, None, channel, None, ...]
+                        distanceMapChannel = currDistanceMaps[
+                            0, None, channel, None, ...
+                        ]
                         atlas_utils.saveImageTensor(
                             distanceMapChannel,
-                            os.path.join(self.output_dir, fileBaseName + "DistanceMap" + str(channel) + self.fileType),
+                            os.path.join(
+                                self.output_dir,
+                                fileBaseName
+                                + "DistanceMap"
+                                + str(channel)
+                                + self.fileType,
+                            ),
                             atlasOrigin,
                             self.meshSpacing,
                             self.meshDir,
@@ -186,27 +243,42 @@ class DeformationFieldAndDeformedImageWriter(Callback):
                 ## save resampled original label
                 atlas_utils.saveImageTensor(
                     sampledLabels[i, None, ...],
-                    os.path.join(self.output_dir, fileBaseName + "Label" + self.fileType),
+                    os.path.join(
+                        self.output_dir, fileBaseName + "Label" + self.fileType
+                    ),
                     atlasOrigin,
                     self.meshSpacing,
                     self.meshDir,
                 )
 
-                flowFieldSpacing = [(2.0 / (pos_flow.shape[i + 2] - 1)) for i in range(len(self.meshSpacing))]
+                flowFieldSpacing = [
+                    (2.0 / (pos_flow.shape[i + 2] - 1))
+                    for i in range(len(self.meshSpacing))
+                ]
 
-                jacobiDetNegFlow = atlas_utils.jacobianDeterminant(neg_flow[i, None, ...], flowFieldSpacing)
+                jacobiDetNegFlow = atlas_utils.jacobianDeterminant(
+                    neg_flow[i, None, ...], flowFieldSpacing
+                )
 
                 atlas_utils.saveImageTensor(
                     jacobiDetNegFlow,
-                    os.path.join(self.output_dir, fileBaseName + "DefFieldJacobian" + self.fileType),
+                    os.path.join(
+                        self.output_dir,
+                        fileBaseName + "DefFieldJacobian" + self.fileType,
+                    ),
                     atlasOrigin,
                     self.meshSpacing,
                     self.meshDir,
                 )
-                jacobiDetPosFlow = atlas_utils.jacobianDeterminant(pos_flow[i, None, ...], flowFieldSpacing)
+                jacobiDetPosFlow = atlas_utils.jacobianDeterminant(
+                    pos_flow[i, None, ...], flowFieldSpacing
+                )
                 atlas_utils.saveImageTensor(
                     jacobiDetPosFlow,
-                    os.path.join(self.output_dir, fileBaseName + "AtlasDefFieldJacobian" + self.fileType),
+                    os.path.join(
+                        self.output_dir,
+                        fileBaseName + "AtlasDefFieldJacobian" + self.fileType,
+                    ),
                     atlasOrigin,
                     self.meshSpacing,
                     self.meshDir,
@@ -261,7 +333,9 @@ class DeformationFieldAndDeformedImageWriter(Callback):
             ## save deformed labels in atlas space
             atlas_utils.saveImageTensor(
                 warpedLabels[i, None, ...],
-                os.path.join(self.output_dir, fileBaseName + "LabelDef" + self.fileType),
+                os.path.join(
+                    self.output_dir, fileBaseName + "LabelDef" + self.fileType
+                ),
                 atlasOrigin,
                 self.meshSpacing,
                 self.meshDir,
@@ -269,7 +343,9 @@ class DeformationFieldAndDeformedImageWriter(Callback):
 
             ## save deformation fields: image space -> atlas space
             atlas_utils.saveDefField(
-                os.path.join(self.output_dir, fileBaseName + "DefField" + self.fileType),
+                os.path.join(
+                    self.output_dir, fileBaseName + "DefField" + self.fileType
+                ),
                 neg_flow[i, None, ...],
                 atlasOrigin,
                 self.meshSpacing,
@@ -304,7 +380,9 @@ class DeformationFieldAndDeformedImageWriter(Callback):
 
             ## save deformation fields: atlas space -> image space
             atlas_utils.saveDefField(
-                os.path.join(self.output_dir, fileBaseName + "AtlasDefField" + self.fileType),
+                os.path.join(
+                    self.output_dir, fileBaseName + "AtlasDefField" + self.fileType
+                ),
                 pos_flow[i, None, ...],
                 atlasOrigin,  # meshOrigin[i].tolist(),
                 self.meshSpacing,
@@ -313,7 +391,10 @@ class DeformationFieldAndDeformedImageWriter(Callback):
 
             atlas_utils.saveImageTensor(
                 deviationFroMeanJacobyMask[i, None, ...],
-                os.path.join(self.output_dir, fileBaseName + "DeviationFroMeanJacobyMask" + self.fileType),
+                os.path.join(
+                    self.output_dir,
+                    fileBaseName + "DeviationFroMeanJacobyMask" + self.fileType,
+                ),
                 atlasOrigin,
                 self.meshSpacing,
                 self.meshDir,
