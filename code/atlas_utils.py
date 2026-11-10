@@ -284,7 +284,7 @@ def saveImage(imageData, imageName, origin, spacing, direction):
     sitk.WriteImage(sitkImage, imageName)
 
 
-def setSeeds(seed=0):
+def setSeeds(seed=0, detectAnomaly=False):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     np.random.seed(seed)
@@ -294,7 +294,7 @@ def setSeeds(seed=0):
     torch.backends.cudnn.benchmark = False
     pl.seed_everything(seed, workers=True)
 
-    torch.autograd.set_detect_anomaly(True)
+    torch.autograd.set_detect_anomaly(detectAnomaly)
 
 
 def getOptimizer(optimizerType):

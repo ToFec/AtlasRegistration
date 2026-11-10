@@ -158,9 +158,12 @@ def getCheckPointString(config):
 
 def getModelAndData(config, stageType):
     seed = config.getParam("seed")
+    detect_anomaly = bool(config.getParam("detectAnomaly"))
 
     if seed is not None:
-        atlas_utils.setSeeds(seed)
+        atlas_utils.setSeeds(seed, detectAnomaly=detect_anomaly)
+    else:
+        torch.autograd.set_detect_anomaly(detect_anomaly)
 
     matMulPrecision = config.getParam("matMulPrecision")
     if matMulPrecision:
@@ -294,9 +297,12 @@ def runTestImgSampling(config, nuOfFilesToWrite):
 
 def runTraining(config, resume: str = None):
     seed = config.getParam("seed")
+    detect_anomaly = bool(config.getParam("detectAnomaly"))
 
     if seed is not None:
-        atlas_utils.setSeeds(seed)
+        atlas_utils.setSeeds(seed, detectAnomaly=detect_anomaly)
+    else:
+        torch.autograd.set_detect_anomaly(detect_anomaly)
 
     matMulPrecision = config.getParam("matMulPrecision")
     if matMulPrecision:
@@ -397,10 +403,9 @@ def runTraining(config, resume: str = None):
         version=logger.version,
     )
 
-    profiler = pl.profilers.AdvancedProfiler(dirpath=".", filename="perf_logs")
-    # profiler = pl.profilers.PyTorchProfiler(
-    #     on_trace_ready=torch.profiler.tensorboard_trace_handler("./tb_logs/profile0")
-    # )
+    profiler = None
+    if config.getParam("enableProfiler"):
+        profiler = pl.profilers.AdvancedProfiler(dirpath=".", filename="perf_logs")
 
     trainer = pl.Trainer(
         accelerator=config.getParam("accelerator"),
@@ -410,7 +415,8 @@ def runTraining(config, resume: str = None):
         callbacks=callBackFunctions,
         auto_lr_find=config.getParam("tuneLR"),
         logger=[logger, imageLogger],
-        profiler=profiler,  # "pytorch"
+        profiler=profiler,
+        detect_anomaly=detect_anomaly,
         deterministic="warn",
         check_val_every_n_epoch=1500,
         max_epochs=config.getParam("epochs"),

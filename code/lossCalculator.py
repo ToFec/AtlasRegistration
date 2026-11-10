@@ -175,133 +175,127 @@ class LossCalculator:
         atlasLabels,
         labels,
     ):
-        # posDeformationField = self.transformer.getDeformationField(pos_flow)
-        # deformedAtlasMeshes = self.transformer(atlasMeshes, posDeformationField)
-        # deformedAtlas = self.transformer.sampleImage(atlasImages, deformedAtlasMeshes)
+        # Build sampling grids and warped tensors only when an active loss
+        # needs them. Reuse tensors shared by multiple losses in this call.
+        tensors = {}
 
-        posDeformationFieldAtlas = self.transformer.combineMeshesAndFlowField(
-            atlasMeshes, pos_flow
+        def get_tensor(name):
+            if name not in tensors:
+                tensors[name] = builders[name]()
+            return tensors[name]
+
+        builders = {
+            "posDeformationFieldAtlas": lambda: (
+                self.transformer.combineMeshesAndFlowField(atlasMeshes, pos_flow)
+            ),
+            "posDeformationField": lambda: (
+                self.transformer.getDeformationField(pos_flow)
+            ),
+            "negDeformationFieldImages": lambda: (
+                self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
+            ),
+            "warpedAtlas": lambda: self.transformer.sampleImage(
+                atlasImages, get_tensor("posDeformationFieldAtlas")
+            ),
+            "warpedAtlasLabels": lambda: self.transformer.sampleImage(
+                atlasLabels, get_tensor("posDeformationFieldAtlas")
+            ),
+            "warpedLabels": lambda: self.transformer.sampleImage(
+                labels, get_tensor("negDeformationFieldImages")
+            ),
+            "warpedImages": lambda: self.transformer.sampleImage(
+                images, get_tensor("negDeformationFieldImages")
+            ),
+            "deformedImages": lambda: self._getDefomredImages(
+                get_tensor("posDeformationField"), neg_flow, images, meshes
+            ),
+            "deformedLabels": lambda: self._getDefomredImages(
+                get_tensor("posDeformationField"), neg_flow, labels, meshes
+            ),
+            "sampledImages": lambda: self.transformer.sampleImage(images, meshes),
+            "sampledLabels": lambda: self.transformer.sampleImage(
+                labels, meshes, interpolationType="nearest"
+            ),
+        }
+
+        zero = pos_flow.new_zeros(())
+
+        def set_active_loss(name, calculate):
+            if self.lossWrapper.getLossFactor(name) != 0.0:
+                value = calculate()
+            else:
+                value = zero
+            self.lossWrapper.setLoss(name, value)
+
+        set_active_loss("reg_loss", lambda: self.regularizationLoss(pos_flow))
+
+        set_active_loss(
+            "volumePreservationLoss",
+            lambda: self.volumePreservationLoss(pos_flow, atlasLabels)[0],
         )
-        posDeformationField = self.transformer.getDeformationField(pos_flow)
-        negDeformationFieldImages = self.transformer.combineMeshesAndFlowField(
-            meshes, neg_flow
-        )  # self.transformer.getDeformationField(neg_flow)
 
-        warpedAtlas = self.transformer.sampleImage(
-            atlasImages, posDeformationFieldAtlas
-        )
-        warpedAtlasLabels = self.transformer.sampleImage(
-            atlasLabels, posDeformationFieldAtlas
-        )
-        warpedLabels = self.transformer.sampleImage(labels, negDeformationFieldImages)
-        warpedImages = self.transformer.sampleImage(images, negDeformationFieldImages)
-
-        deformedImages = self._getDefomredImages(
-            posDeformationField, neg_flow, images, meshes
-        )
-        deformedLabels = self._getDefomredImages(
-            posDeformationField, neg_flow, labels, meshes
-        )
-
-        sampledImages = self.transformer.sampleImage(images, meshes)
-        sampledLabels = self.transformer.sampleImage(
-            labels, meshes, interpolationType="nearest"
-        )
-
-        self.lossWrapper.setLoss("reg_loss", self.regularizationLoss(pos_flow))
-
-        deviationFroMeanJacobyMask = None
-        # if self.lossWrapper.lossFactors["volumePreservationLoss"] != 0.0:
-        #    deviationFroMeanJacobyMask = self.volumePreservationLoss.getDeviationFromMeanJacobyMask(
-        #        pos_flow.detach(), atlasLabels
-        #    )
-
-        if self.lossWrapper.getLossFactor("volumePreservationLoss") != 0.0:
-            vpL, _ = self.volumePreservationLoss(pos_flow, atlasLabels)
-            self.lossWrapper.setLoss("volumePreservationLoss", vpL)
-
-        # increase regularisation loss inside mask and set other losses to zero
-        if deviationFroMeanJacobyMask is not None:
-            deviationFroMeanJacobyMask = 1.0 - deviationFroMeanJacobyMask.detach()
-
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "sim_loss",
-            self._getImageSpaceSimilarityLoss(
-                warpedAtlas, sampledImages, deviationFroMeanJacobyMask
+            lambda: self._getImageSpaceSimilarityLoss(
+                get_tensor("warpedAtlas"), get_tensor("sampledImages")
             ),
         )
 
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "labelSimilarityLoss",
-            self._getDiceloss(
-                sampledLabels, warpedAtlasLabels, deviationFroMeanJacobyMask
+            lambda: self._getDiceloss(
+                get_tensor("sampledLabels"), get_tensor("warpedAtlasLabels")
             ),
         )
 
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "labelSimilarityLossAtlasSpace",
-            self._getDiceloss(atlasLabels, warpedLabels, deviationFroMeanJacobyMask),
+            lambda: self._getDiceloss(atlasLabels, get_tensor("warpedLabels")),
         )
 
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "pair_sim_loss",
-            self._getImageSpaceSimilarityLoss(
-                deformedImages, sampledImages, deviationFroMeanJacobyMask
+            lambda: self._getImageSpaceSimilarityLoss(
+                get_tensor("deformedImages"), get_tensor("sampledImages")
             ),
         )
 
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "imgSpaceLabelLoss",
-            self._getDiceloss(
-                sampledLabels, deformedLabels, deviationFroMeanJacobyMask
+            lambda: self._getDiceloss(
+                get_tensor("sampledLabels"), get_tensor("deformedLabels")
             ),
         )
 
         batch_size = meshes.shape[0]
-        if (batch_size % 2) == 0:
-            if deviationFroMeanJacobyMask is not None:
-                deviationFroMeanJacobyMaskSubMaskEnd = deviationFroMeanJacobyMask[
-                    int(batch_size / 2) :
-                ]
-                deviationFroMeanJacobyMaskSubMaskStart = deviationFroMeanJacobyMask[
-                    : int(batch_size / 2)
-                ]
-            else:
-                deviationFroMeanJacobyMaskSubMaskEnd = None
-                deviationFroMeanJacobyMaskSubMaskStart = None
-            self.lossWrapper.setLoss(
+        if batch_size % 2 == 0:
+            half = batch_size // 2
+            set_active_loss(
                 "atlas_pair_sim_loss",
-                self._getImageSpaceSimilarityLoss(
-                    warpedImages[: int(batch_size / 2)],
-                    warpedImages[int(batch_size / 2) :],
-                    deviationFroMeanJacobyMaskSubMaskEnd,
+                lambda: self._getImageSpaceSimilarityLoss(
+                    get_tensor("warpedImages")[:half],
+                    get_tensor("warpedImages")[half:],
                 ),
             )
-
-            self.lossWrapper.setLoss(
+            set_active_loss(
                 "atlasSpaceLabelLoss",
-                self._getDiceloss(
-                    warpedLabels[: int(batch_size / 2)],
-                    warpedLabels[int(batch_size / 2) :],
-                    deviationFroMeanJacobyMaskSubMaskStart,
+                lambda: self._getDiceloss(
+                    get_tensor("warpedLabels")[:half],
+                    get_tensor("warpedLabels")[half:],
                 ),
             )
         else:
-            self.lossWrapper.setLoss(
-                "atlas_pair_sim_loss",
-                torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss")),
-            )
-            self.lossWrapper.setLoss(
-                "atlasSpaceLabelLoss",
-                torch.zeros_like(self.lossWrapper.getUnweightedLoss("reg_loss")),
-            )
+            self.lossWrapper.setLoss("atlas_pair_sim_loss", zero)
+            self.lossWrapper.setLoss("atlasSpaceLabelLoss", zero)
 
-        self.lossWrapper.setLoss(
+        set_active_loss(
             "defFieldInverseConsistencyLoss",
-            self.defFieldInverseConsistencyLoss(pos_flow, neg_flow),
+            lambda: self.defFieldInverseConsistencyLoss(pos_flow, neg_flow),
         )
-
-        self.lossWrapper.setLoss("jacobianLoss", self.defFieldJacobianLoss(pos_flow))
+        set_active_loss(
+            "jacobianLoss",
+            lambda: self.defFieldJacobianLoss(pos_flow),
+        )
 
     def getLosses(self):
         return self.lossWrapper
