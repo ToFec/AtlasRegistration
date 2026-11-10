@@ -32,7 +32,9 @@ class AtlasDataModule(pl.LightningDataModule):
         self.batchSize = config.getParam("batchSize")
         self.train_val_ratio = config.getParam("trainValRatio")
         self.num_workers = config.getParam("numberOfWorkersDataLoader")
-        self.persistentWorkers = config.getParam("numberOfWorkersDataLoader")
+        self.persistentWorkers = (
+            bool(config.getParam("persistentWorkers")) and self.num_workers > 0
+        )
         self.pinMemory = config.getParam("pinMemory")
         self.shuffle = False
         self.imgFileNameColIdx = config.getParam("imageColIdxInTrainFile")
@@ -146,6 +148,13 @@ class AtlasDataModule(pl.LightningDataModule):
                 subjectDict["labelPath"] = labelFileName
 
             scalarImage = tio.ScalarImage.from_sitk(sitkImage)
+            if self.doNormalisation:
+                # Normalize once at native resolution, without resampling.
+                normalizedSubject = tio.ZNormalization()(
+                    tio.Subject(image=scalarImage)
+                )
+                scalarImage = normalizedSubject["image"]
+
             subjectDict["image"] = scalarImage
             subjectDict["imagePath"] = imageFileName
 
@@ -318,9 +327,6 @@ class AtlasDataModule(pl.LightningDataModule):
             )
             augmentations.append(augment)
 
-        if self.doNormalisation:
-            transform = tio.ZNormalization()  # (masking_method="label")
-            augmentations.append(transform)
         return tio.Compose(augmentations)
 
     def _dataSplit(self):
