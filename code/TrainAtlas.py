@@ -20,7 +20,9 @@ import pytorch_lightning as pl
 from pytorch_lightning.loggers import TensorBoardLogger
 import torch
 from ImageLogger import ImageLogger
-from DeformationFieldAndDeformedImageWriter import DeformationFieldAndDeformedImageWriter
+from DeformationFieldAndDeformedImageWriter import (
+    DeformationFieldAndDeformedImageWriter,
+)
 
 from ray import tune
 from ray.tune.integration.pytorch_lightning import TuneReportCallback
@@ -76,35 +78,68 @@ def getCheckPointString(config):
         + "{:.2f}".format(reg_factor)
     )
     if sim_factor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "{:.2f}".format(sim_factor)
+        stringForStoringVariables = stringForStoringVariables + "{:.2f}".format(
+            sim_factor
+        )
     if pair_sim_factor is not None and pair_sim_factor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_Isim_" + "{:.2f}".format(pair_sim_factor)
+        stringForStoringVariables = (
+            stringForStoringVariables + "_Isim_" + "{:.2f}".format(pair_sim_factor)
+        )
 
     if imgSpaceLabelSimFactor is not None and imgSpaceLabelSimFactor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_ILSim" + "{:.2f}".format(imgSpaceLabelSimFactor)
+        stringForStoringVariables = (
+            stringForStoringVariables
+            + "_ILSim"
+            + "{:.2f}".format(imgSpaceLabelSimFactor)
+        )
 
     if atlas_Pair_Sim_Factor is not None and atlas_Pair_Sim_Factor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_Asim" + "{:.2f}".format(atlas_Pair_Sim_Factor)
+        stringForStoringVariables = (
+            stringForStoringVariables + "_Asim" + "{:.2f}".format(atlas_Pair_Sim_Factor)
+        )
 
     if atlasSpaceLabelSimFactor is not None and atlasSpaceLabelSimFactor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_ALSim" + "{:.2f}".format(atlasSpaceLabelSimFactor)
+        stringForStoringVariables = (
+            stringForStoringVariables
+            + "_ALSim"
+            + "{:.2f}".format(atlasSpaceLabelSimFactor)
+        )
 
     if smooth_factor is not None and smooth_factor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_smooth_" + "{:.2f}".format(smooth_factor)
+        stringForStoringVariables = (
+            stringForStoringVariables + "_smooth_" + "{:.2f}".format(smooth_factor)
+        )
 
     if labelSimilarityFactor is not None and labelSimilarityFactor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_lSim_" + "{:.2f}".format(labelSimilarityFactor)
-
-    if labelSimilarityFactorAtlasSpace is not None and labelSimilarityFactorAtlasSpace > 0.0:
         stringForStoringVariables = (
-            stringForStoringVariables + "_lSimA_" + "{:.2f}".format(labelSimilarityFactorAtlasSpace)
+            stringForStoringVariables
+            + "_lSim_"
+            + "{:.2f}".format(labelSimilarityFactor)
+        )
+
+    if (
+        labelSimilarityFactorAtlasSpace is not None
+        and labelSimilarityFactorAtlasSpace > 0.0
+    ):
+        stringForStoringVariables = (
+            stringForStoringVariables
+            + "_lSimA_"
+            + "{:.2f}".format(labelSimilarityFactorAtlasSpace)
         )
 
     if volumePreservationLossFactor is not None and volumePreservationLossFactor > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_vp_" + "{:.2f}".format(volumePreservationLossFactor)
+        stringForStoringVariables = (
+            stringForStoringVariables
+            + "_vp_"
+            + "{:.2f}".format(volumePreservationLossFactor)
+        )
 
     if inverseConsistencyLoss is not None and inverseConsistencyLoss > 0.0:
-        stringForStoringVariables = stringForStoringVariables + "_inv_" + "{:.2f}".format(inverseConsistencyLoss)
+        stringForStoringVariables = (
+            stringForStoringVariables
+            + "_inv_"
+            + "{:.2f}".format(inverseConsistencyLoss)
+        )
 
     stringForStoringVariables = (
         stringForStoringVariables
@@ -123,9 +158,12 @@ def getCheckPointString(config):
 
 def getModelAndData(config, stageType):
     seed = config.getParam("seed")
+    detect_anomaly = bool(config.getParam("detectAnomaly"))
 
     if seed is not None:
-        atlas_utils.setSeeds(seed)
+        atlas_utils.setSeeds(seed, detectAnomaly=detect_anomaly)
+    else:
+        torch.autograd.set_detect_anomaly(detect_anomaly)
 
     matMulPrecision = config.getParam("matMulPrecision")
     if matMulPrecision:
@@ -133,7 +171,12 @@ def getModelAndData(config, stageType):
 
     stringForStoringVariables = getCheckPointString(config)
 
-    f = open(os.path.join(config.getParam("checkPointPath"), stringForStoringVariables + ".txt"), "r")
+    f = open(
+        os.path.join(
+            config.getParam("checkPointPath"), stringForStoringVariables + ".txt"
+        ),
+        "r",
+    )
     checkPointPath = f.read().splitlines()[0]
 
     model = AtlasModule.load_from_checkpoint(checkPointPath)
@@ -171,7 +214,9 @@ def runTests(config):
 
 def runPrediction(config):
     model, data = getModelAndData(config, "test")
-    pred_writer = DeformationFieldAndDeformedImageWriter(config, isStageTypePredict=True)
+    pred_writer = DeformationFieldAndDeformedImageWriter(
+        config, isStageTypePredict=True
+    )
     evaluationWriter = PredictionEvaluationWriter(config)
     trainer = pl.Trainer(
         accelerator=config.getParam("accelerator"),
@@ -237,7 +282,9 @@ def runTestImgSampling(config, nuOfFilesToWrite):
             fileBaseName = os.path.splitext(os.path.basename(imageNames[i]))[0]
             atlas_utils.saveImageTensor(
                 networkImageToRegInput[i, None, ...],
-                os.path.join(output_dir, fileBaseName + str(filesWritten) + "Sampled.nrrd"),
+                os.path.join(
+                    output_dir, fileBaseName + str(filesWritten) + "Sampled.nrrd"
+                ),
                 meshOrigin[i].tolist(),
                 meshSpacing,
                 meshDir,
@@ -250,17 +297,18 @@ def runTestImgSampling(config, nuOfFilesToWrite):
 
 def runTraining(config, resume: str = None):
     seed = config.getParam("seed")
+    detect_anomaly = bool(config.getParam("detectAnomaly"))
 
     if seed is not None:
-        atlas_utils.setSeeds(seed)
+        atlas_utils.setSeeds(seed, detectAnomaly=detect_anomaly)
+    else:
+        torch.autograd.set_detect_anomaly(detect_anomaly)
 
     matMulPrecision = config.getParam("matMulPrecision")
     if matMulPrecision:
         atlas_utils.setMatmulPrecision(matMulPrecision)
 
     stringForStoringVariables = getCheckPointString(config)
-
-    
 
     if resume is None:
         network = NetworkFactory.getNetwork(config)
@@ -286,7 +334,9 @@ def runTraining(config, resume: str = None):
             networkOptimizer_class=optimizer,
             atlasOptimizer_class=optimizer,
             useLrScheduler=config.getParam("lrScheduler"),
-            logTemporaryDeformationFields=config.getParam("logTemporaryDeformationFields"),
+            logTemporaryDeformationFields=config.getParam(
+                "logTemporaryDeformationFields"
+            ),
         )
     else:
         f = open(resume, "r")
@@ -305,7 +355,11 @@ def runTraining(config, resume: str = None):
         atlasImage, atlasMesh, atlasOrigin, atlasLabel = data.getInitalAtlas()
 
         model.setAtlasInformation(
-            atlasImage, atlasLabel, atlasMesh, atlasOrigin, atlasLearning_rate=config.getParam("atlasLearningRate")
+            atlasImage,
+            atlasLabel,
+            atlasMesh,
+            atlasOrigin,
+            atlasLearning_rate=config.getParam("atlasLearningRate"),
         )
 
         model.alr = config.getParam("atlasLearningRate")
@@ -349,10 +403,9 @@ def runTraining(config, resume: str = None):
         version=logger.version,
     )
 
-    profiler = pl.profilers.AdvancedProfiler(dirpath=".", filename="perf_logs")
-    # profiler = pl.profilers.PyTorchProfiler(
-    #     on_trace_ready=torch.profiler.tensorboard_trace_handler("./tb_logs/profile0")
-    # )
+    profiler = None
+    if config.getParam("enableProfiler"):
+        profiler = pl.profilers.AdvancedProfiler(dirpath=".", filename="perf_logs")
 
     trainer = pl.Trainer(
         accelerator=config.getParam("accelerator"),
@@ -362,9 +415,10 @@ def runTraining(config, resume: str = None):
         callbacks=callBackFunctions,
         auto_lr_find=config.getParam("tuneLR"),
         logger=[logger, imageLogger],
-        profiler=profiler,  # "pytorch"
+        profiler=profiler,
+        detect_anomaly=detect_anomaly,
         deterministic="warn",
-        check_val_every_n_epoch=5,
+        check_val_every_n_epoch=1500,
         max_epochs=config.getParam("epochs"),
     )
 
@@ -379,25 +433,42 @@ def runTraining(config, resume: str = None):
     print("Training duration:", dt.datetime.now() - start)
 
     if checkpoint_callback.best_model_path:
-        f = open(os.path.join(config.getParam("checkPointPath"), stringForStoringVariables + ".txt"), "w")
+        f = open(
+            os.path.join(
+                config.getParam("checkPointPath"), stringForStoringVariables + ".txt"
+            ),
+            "w",
+        )
         f.write(checkpoint_callback.best_model_path)
         f.close()
 
 
 parser = argparse.ArgumentParser(description="Atlas Registration")
 parser.add_argument("-c", "--configFile", dest="configFile", help="configuration file")
-parser.add_argument("-t", "--test", dest="runTests", action="store_true", help="run tests with best model")
+parser.add_argument(
+    "-t",
+    "--test",
+    dest="runTests",
+    action="store_true",
+    help="run tests with best model",
+)
 parser.add_argument("-p", "--predict", dest="predict", action="store_true")
 parser.add_argument("-o", "--optimiseParams", dest="hpyerSearch", action="store_true")
-parser.add_argument("-a", "--analyseHyperParamSearch", dest="analyseHyperSearch", action="store_true")
+parser.add_argument(
+    "-a", "--analyseHyperParamSearch", dest="analyseHyperSearch", action="store_true"
+)
 parser.add_argument("-s", "--testSampling", dest="testSampling", default=0, type=int)
 parser.add_argument("-r", "--resume", dest="resume")
 
 
 def valiateConfigFile(configuration: Config):
-    useAtlasSpaceAsReferenceForMeshCreation = configuration.getParam("useAtlasSpaceAsReferenceForMeshCreation")
+    useAtlasSpaceAsReferenceForMeshCreation = configuration.getParam(
+        "useAtlasSpaceAsReferenceForMeshCreation"
+    )
     atlasImage = configuration.getParam("atlasImage")
-    initializeAtlasWithAverageImg = configuration.getParam("initializeAtlasWithAverageImg")
+    initializeAtlasWithAverageImg = configuration.getParam(
+        "initializeAtlasWithAverageImg"
+    )
 
     retVal = True
 
@@ -424,7 +495,9 @@ def runHyperParamSearchTraining(configDict: dict):
 
 def analyseHyperParamSearch(config: Config):
     analysisPath = os.path.join(RayDefaultStoratePath, "tune_atlas")
-    analysis = tune.ExperimentAnalysis(analysisPath, default_metric="atlasLabelSim", default_mode="min")
+    analysis = tune.ExperimentAnalysis(
+        analysisPath, default_metric="atlasLabelSim", default_mode="min"
+    )
     best_result = analysis.best_result
     print("##### Best config #########")
     print(best_result)
@@ -434,7 +507,9 @@ def analyseHyperParamSearch(config: Config):
     print(analysis.best_checkpoint)
     resultDataFrame = analysis.results_df
 
-    resultDataFrame.to_csv(os.path.join(config.getParam("outputPath"), "HyperParamSearchResults.csv"))
+    resultDataFrame.to_csv(
+        os.path.join(config.getParam("outputPath"), "HyperParamSearchResults.csv")
+    )
 
 
 def runHyperParamSearch(config: Config):

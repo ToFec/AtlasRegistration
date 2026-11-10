@@ -129,7 +129,6 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         warpedImages = self.transformer.sampleImage(
             images, negDeformationFieldImages
         ).cpu()
-        # labels = atlas_utils.convertDistanceMapToLabelMap(labels)
         warpedLabels = self.transformer.sampleImage(
             loadedLabels,
             negDeformationFieldImages,
