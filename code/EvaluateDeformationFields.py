@@ -67,8 +67,30 @@ def calculate_jacobian(field, vector_convention="LPS"):
 
 
 def summarize(jacobian):
-    """Summarize all voxels, including background and image boundaries."""
+    """Summarize selected voxels; undefined statistics are NaN if empty."""
     voxel_count = jacobian.size
+    if voxel_count == 0:
+        return {
+            "voxel_count": 0,
+            "negative_jacobian_count": 0,
+            "nonpositive_jacobian_count": 0,
+            **dict.fromkeys(
+                (
+                    "fof",
+                    "fof_percent",
+                    "nonpositive_fraction",
+                    "jacobian_min",
+                    "jacobian_max",
+                    "jacobian_mean",
+                    "jacobian_std",
+                    "jacobian_median",
+                    "jacobian_p01",
+                    "jacobian_p99",
+                    "mean_abs_jacobian_minus_one",
+                ),
+                float("nan"),
+            ),
+        }
     negative_count = int(np.count_nonzero(jacobian < 0.0))
     nonpositive_count = int(np.count_nonzero(jacobian <= 0.0))
 
@@ -88,6 +110,49 @@ def summarize(jacobian):
         "jacobian_p99": float(np.percentile(jacobian, 99)),
         "mean_abs_jacobian_minus_one": float(np.mean(np.abs(jacobian - 1.0))),
     }
+
+
+def iter_mask_regions(field, mask_paths):
+    """Yield inside/outside selections on the field's physical sampling grid."""
+    union = np.zeros(tuple(reversed(field.GetSize())), dtype=bool)
+
+    for filename in mask_paths:
+        mask_image = sitk.ReadImage(str(filename))
+        if (
+            mask_image.GetDimension() != 3
+            or mask_image.GetNumberOfComponentsPerPixel() != 1
+        ):
+            raise ValueError(f"Expected a scalar 3D mask: {filename}")
+
+        mask_values = sitk.GetArrayFromImage(mask_image)
+        if not np.isfinite(mask_values).all():
+            raise ValueError(f"Mask contains NaN or infinite values: {filename}")
+        if np.any(mask_values < 0):
+            raise ValueError(f"Mask must contain nonnegative values: {filename}")
+
+        # Threshold before resampling so any positive value denotes structure.
+        binary_image = sitk.GetImageFromArray(
+            (mask_values > 0).astype(np.uint8)
+        )
+        binary_image.CopyInformation(mask_image)
+
+        aligned_image = sitk.Resample(
+            binary_image,
+            field,
+            sitk.Transform(3, sitk.sitkIdentity),
+            sitk.sitkNearestNeighbor,
+            0,
+            sitk.sitkUInt8,
+        )
+        inside = sitk.GetArrayFromImage(aligned_image).astype(bool)
+        union |= inside
+
+        mask_name = str(Path(filename).resolve())
+        yield mask_name, "inside", inside
+        yield mask_name, "outside", ~inside
+
+    yield "union", "inside", union
+    yield "union", "outside", ~union
 
 
 def main(argv=None):
@@ -113,6 +178,17 @@ def main(argv=None):
         "--jacobian-dir", help="Optionally save determinant images here."
     )
     parser.add_argument(
+        "--masks",
+        nargs="+",
+        metavar="MASK",
+        help=(
+            "Scalar nonnegative mask images: values > 0 define each structure. "
+            "Report inside/outside statistics for each mask and their union. "
+            "Masks are aligned to each field using physical coordinates and "
+            "nearest-neighbor resampling; outside coverage is background."
+        ),
+    )
+    parser.add_argument(
         "--vector-convention",
         choices=("LPS", "RAS"),
         default="LPS",
@@ -128,8 +204,12 @@ def main(argv=None):
 
     output_path = Path(args.output)
     input_paths = [Path(filename) for filename in args.fields]
-    if any(path.resolve() == output_path.resolve() for path in input_paths):
-        parser.error("Output CSV must not overwrite an input field.")
+    mask_paths = [Path(filename) for filename in (args.masks or [])]
+    protected_paths = {
+        path.resolve() for path in input_paths + mask_paths
+    }
+    if output_path.resolve() in protected_paths:
+        parser.error("Output CSV must not overwrite an input field or mask.")
 
     jacobian_dir = Path(args.jacobian_dir) if args.jacobian_dir else None
     if jacobian_dir is not None:
@@ -150,11 +230,10 @@ def main(argv=None):
                 name = path.name
                 name = name[:-7] if name.endswith(".nii.gz") else path.stem
                 map_path = jacobian_dir / f"{index:04d}_{name}_jacobian.nrrd"
-                if any(
-                    map_path.resolve() == input_path.resolve()
-                    for input_path in input_paths
-                ):
-                    raise ValueError("Jacobian output would overwrite an input.")
+                if map_path.resolve() in protected_paths:
+                    raise ValueError(
+                        "Jacobian output would overwrite an input field or mask."
+                    )
                 if map_path.resolve() == output_path.resolve():
                     raise ValueError("Jacobian output would overwrite the CSV.")
 
@@ -163,7 +242,22 @@ def main(argv=None):
                 sitk.WriteImage(jacobian_image, str(map_path), True)
                 row["jacobian_file"] = str(map_path.resolve())
 
-            rows.append(row)
+            if mask_paths:
+                row["mask"] = ""
+                row["region"] = "whole_field"
+                rows.append(row)
+
+                for mask_name, region_name, selection in iter_mask_regions(
+                    field, mask_paths
+                ):
+                    region_row = row.copy()
+                    region_row.update(summarize(jacobian[selection]))
+                    region_row["mask"] = mask_name
+                    region_row["region"] = region_name
+                    rows.append(region_row)
+            else:
+                rows.append(row)
+
             print(
                 f"{path}: FoF={row['fof_percent']:.6f}%, "
                 f"mean J={row['jacobian_mean']:.6f}, "
@@ -185,8 +279,8 @@ def main(argv=None):
             parser.exit(
                 1,
                 f"Cannot append to {output_path}: CSV header does not match. "
-                "Use the same delimiter and --jacobian-dir setting as before, "
-                "or choose a different output file.\n",
+                "Use the same delimiter, --jacobian-dir setting, and mask "
+                "reporting mode as before, or choose a different output file.\n",
             )
 
     with output_path.open("a", newline="", encoding="utf-8") as output:
