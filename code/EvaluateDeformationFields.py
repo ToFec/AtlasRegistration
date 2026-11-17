@@ -112,8 +112,31 @@ def summarize(jacobian):
     }
 
 
-def iter_mask_regions(field, mask_paths):
-    """Yield inside/outside selections on the field's physical sampling grid."""
+def iter_shell_regions(field, inside, shell_edges):
+    """Yield exterior shells using physical distances, assumed to be mm."""
+    if not inside.any():
+        for lower, upper in zip(shell_edges[:-1], shell_edges[1:]):
+            yield f"shell_{lower:g}_{upper:g}mm", np.zeros_like(inside)
+        return
+
+    binary_image = sitk.GetImageFromArray(inside.astype(np.uint8))
+    binary_image.CopyInformation(field)
+    distance_image = sitk.SignedMaurerDistanceMap(
+        binary_image,
+        insideIsPositive=False,
+        squaredDistance=False,
+        useImageSpacing=True,
+    )
+    distances = sitk.GetArrayFromImage(distance_image)
+
+    for lower, upper in zip(shell_edges[:-1], shell_edges[1:]):
+        # Exclude the structure; shared boundaries belong to the nearer shell.
+        selection = ~inside & (distances > lower) & (distances <= upper)
+        yield f"shell_{lower:g}_{upper:g}mm", selection
+
+
+def iter_mask_regions(field, mask_paths, shell_edges):
+    """Yield inside/outside and shell selections for each mask and their union."""
     union = np.zeros(tuple(reversed(field.GetSize())), dtype=bool)
 
     for filename in mask_paths:
@@ -151,8 +174,18 @@ def iter_mask_regions(field, mask_paths):
         yield mask_name, "inside", inside
         yield mask_name, "outside", ~inside
 
+        for region_name, selection in iter_shell_regions(
+            field, inside, shell_edges
+        ):
+            yield mask_name, region_name, selection
+
     yield "union", "inside", union
     yield "union", "outside", ~union
+
+    for region_name, selection in iter_shell_regions(
+        field, union, shell_edges
+    ):
+        yield "union", region_name, selection
 
 
 def main(argv=None):
@@ -197,7 +230,35 @@ def main(argv=None):
             "(default: LPS). Does not change image geometry."
         ),
     )
+    parser.add_argument(
+        "--shell-edges",
+        nargs="+",
+        type=float,
+        default=[0.0, 5.0, 10.0],
+        metavar="MM",
+        help=(
+            "Increasing exterior shell boundaries in mm, starting at zero "
+            "(default: 0 5 10). Used with --masks. Distances are calculated "
+            "after mask alignment; shells are clipped to the field coverage."
+        ),
+    )
     args = parser.parse_args(argv)
+
+    if (
+        len(args.shell_edges) < 2
+        or not np.isfinite(args.shell_edges).all()
+        or args.shell_edges[0] != 0.0
+        or any(
+            upper <= lower
+            for lower, upper in zip(
+                args.shell_edges[:-1], args.shell_edges[1:]
+            )
+        )
+    ):
+        parser.error(
+            "--shell-edges must contain at least two finite, strictly "
+            "increasing values starting at zero."
+        )
 
     if len(args.delimiter) != 1 or args.delimiter in "\r\n":
         parser.error("--delimiter must be a single non-newline character.")
@@ -248,7 +309,7 @@ def main(argv=None):
                 rows.append(row)
 
                 for mask_name, region_name, selection in iter_mask_regions(
-                    field, mask_paths
+                    field, mask_paths, args.shell_edges
                 ):
                     region_row = row.copy()
                     region_row.update(summarize(jacobian[selection]))
