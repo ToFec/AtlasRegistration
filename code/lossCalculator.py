@@ -297,6 +297,11 @@ class LossCalculator:
             lambda: self.defFieldJacobianLoss(pos_flow),
         )
 
+        # Break the get_tensor -> builders -> lambdas -> get_tensor cycle.
+        # Autograd retains tensors required by the stored active losses.
+        builders.clear()
+        tensors.clear()
+
     def getLosses(self):
         return self.lossWrapper
 

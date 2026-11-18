@@ -259,6 +259,16 @@ class AtlasModule(pl.LightningModule):
         optAtlas.zero_grad()
         self.epochEndLogging(outputs, "Train")
 
+        # Temporary diagnostics: allocated memory should stabilize after warm-up.
+        if self.device.type == "cuda":
+            allocated = torch.cuda.memory_allocated(self.device) / 1024**3
+            reserved = torch.cuda.memory_reserved(self.device) / 1024**3
+            print(
+                f"Epoch {self.current_epoch}: "
+                f"GPU allocated={allocated:.2f} GiB, "
+                f"reserved={reserved:.2f} GiB"
+            )
+
     def validation_epoch_end(self, outputs):
         self.epochEndLogging(outputs, "Validation")
 
