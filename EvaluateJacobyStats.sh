@@ -17,6 +17,8 @@ gtvs=$(find $BASEDIR -type f -wholename '*/NRRD/HM*res.nrrd')
 # gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd')
 #gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd') # Frbg
 #gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'HM*res.nrrd') # TUM
+# gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd') # Frbg
+# gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'HM*res.nrrd') # TUM
 # gtvs=$(find $BASEDIR -type d -name 'NRRD' -exec find {} -maxdepth 1 -type f -name 'HM*res.nrrd' \;)
 for gtv in $gtvs; do
   imgDir=$(dirname $gtv)
@@ -39,7 +41,8 @@ for gtv in $gtvs; do
     continue
   fi
 
-  python code/JacobyStats.py -m "${gtv}" -r "${imgDir}/${affineRegName}" -d "${defFieldFile}" -o "jacobiStats10mm${folderForDeffields}Tum.csv" -n "/media/fechter/DATA/Bilder/Atlas/seg35_short.nrrd" -c "10.0"
+  # python code/JacobyStats.py -m "${gtv}" -r "${imgDir}/BHFI_vtkMRMLLinearTransformNodeH12Dof.h5" -d "${imgDir}/${folderForDeffields}/DefField.mha" -o "jacobiStats10mm${folderForDeffields}.csv" -n "/home/fechter/Bilder/Atlas/seg35_short.nrrd" -c "10.0"
+  python code/JacobyStats.py -m "${gtv}" -r "${imgDir}/${affineRegName}" -d "${imgDir}/${folderForDeffields}/DefField.mha" -o "jacobiStats10mm${folderForDeffields}Kiel.csv" -n "/home/fechter/Bilder/Atlas/seg35_short.nrrd" -c "10.0"
 
   echo "done"
 done

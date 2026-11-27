@@ -15,9 +15,10 @@ fi
 
 # gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd')
 # gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd') # Frbg
-#gtvs=$(find $BASEDIR -type d -name 'NRRD' -exec find {} -maxdepth 1 -type f -name 'HM*res.nrrd' \;)
+# gtvs=$(find $BASEDIR -type f -wholename '*/NRRD/HM*res.nrrd')
+# gtvs=$(find $BASEDIR -maxdepth 3 -type f -name 'GTV*.nrrd') # Frbg
 gtvs=$(find $BASEDIR -type f -wholename '*NRRD/HM*res.nrrd') # TUM
-# gtvs=$(find $BASEDIR -type d -name 'NRRD' -exec find {} -maxdepth 1 -type f -name 'GTV*.nrrd' \;)
+#gtvs=$(find $BASEDIR -type d -name 'NRRD' -exec find {} -maxdepth 1 -type f -name 'HM*res.nrrd' \;)
 for gtv in $gtvs; do
   imgDir=$(dirname $gtv)
   filename=$(basename $gtv)
@@ -45,7 +46,7 @@ for gtv in $gtvs; do
 
   python code/ApplyTransformationsToFiles.py -i "${gtv}" -o "${imgDir}/${folderForDeffields}/${name}Rigid.${extension}" -r "${imgDir}/${affineRegName}" -b
 
-  python gtvStats.py -f "${imgDir}/${folderForDeffields}/${name}Rigid.${extension}" -s "${imgDir}/${folderForDeffields}/${filename}" -o "gtvStats${folderForDeffields}Tum.csv"
+  python gtvStats.py -f "${imgDir}/${folderForDeffields}/${name}Rigid.${extension}" -s "${imgDir}/${folderForDeffields}/${filename}" -o "gtvStats${folderForDeffields}Kiel.csv"
 
   echo "done"
 done

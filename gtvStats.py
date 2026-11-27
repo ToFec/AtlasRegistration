@@ -48,7 +48,7 @@ def main(argv):
         if not file_exists:
             w.writerow(("FileName0", "FileName1", "Volume0", "Volume1", "VolumeRatio"))
 
-        w.writerow([fileName, secondFileName, str(volume0), str(volume1), str(volume0 / volume1)])
+        w.writerow([fileName, secondFileName, str(volume0), str(volume1), str(volume1 / volume0)])
 
     f.close()
 

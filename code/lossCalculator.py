@@ -4,7 +4,7 @@ Created on Apr 28, 2023
 @author: fechter
 """
 
-from losses import LossFactory
+from losses import LossFactory, EncodedLabelDistanceLoss
 from imageTransformation import Transformation
 import torch
 from LossWrapper import LossWrapper
@@ -38,7 +38,14 @@ class LossCalculator:
 
         diceLoss = config.getParam("labelLoss")
         if diceLoss is not None and diceLoss in LossFactory.lossMap:
-            self.diceLoss = LossFactory.lossMap[diceLoss]()
+            if diceLoss == "EncodedLabelDistance":
+                if not config.getParam("convertToDistanceMaps"):
+                    raise ValueError("EncodedLabelDistance requires convertToDistanceMaps=true")
+                self.diceLoss = EncodedLabelDistanceLoss(
+                    **(config.getParam("encodedLabelDistanceOptions") or {})
+                )
+            else:
+                self.diceLoss = LossFactory.lossMap[diceLoss]()
             ignoreBackground = config.getParam("ignoreBackground")
             if ignoreBackground:
                 upperThreshold = 0
@@ -156,6 +163,14 @@ class LossCalculator:
         dscLoss = self.diceLoss(label0, label1, mask)
         return dscLoss
 
+    @staticmethod
+    def _reverseBatch(values):
+        return values[::-1] if isinstance(values, list) else values.flip(0)
+
+    def _getOtherSubjectGrid(self, meshes, neg_flow, posDeformationField):
+        source_grid = self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
+        return self.transformer.sampleImage(self._reverseBatch(source_grid), posDeformationField)
+
     def _getImageSpaceSimilarityLoss(self, imgs0, imgs1, mask=None):
         imgSpaceSimLoss = self.similarityLoss(imgs0, imgs1, mask)
         return imgSpaceSimLoss / imgs0.shape[0]
@@ -220,9 +235,32 @@ class LossCalculator:
 
         zero = pos_flow.new_zeros(())
 
+        encoded_builders = {}
+        if isinstance(self.diceLoss, EncodedLabelDistanceLoss):
+            encoded_builders = {
+                "labelSimilarityLoss": lambda: self.diceLoss(
+                    atlasLabels, labels,
+                    source_grid=get_tensor("posDeformationFieldAtlas"), target_grid=meshes,
+                ),
+                "labelSimilarityLossAtlasSpace": lambda: self.diceLoss(
+                    labels, atlasLabels, source_grid=get_tensor("negDeformationFieldImages"),
+                ),
+                "imgSpaceLabelLoss": lambda: self.diceLoss(
+                    self._reverseBatch(labels), labels,
+                    source_grid=self._getOtherSubjectGrid(
+                        meshes, neg_flow, get_tensor("posDeformationField")
+                    ), target_grid=meshes,
+                ),
+                "atlasSpaceLabelLoss": lambda: self.diceLoss(
+                    labels[:half], labels[half:],
+                    source_grid=get_tensor("negDeformationFieldImages")[:half],
+                    target_grid=get_tensor("negDeformationFieldImages")[half:],
+                ),
+            }
+
         def set_active_loss(name, calculate):
             if self.lossWrapper.getLossFactor(name) != 0.0:
-                value = calculate()
+                value = encoded_builders.get(name, calculate)()
             else:
                 value = zero
             self.lossWrapper.setLoss(name, value)
@@ -300,12 +338,29 @@ class LossCalculator:
         # Break the get_tensor -> builders -> lambdas -> get_tensor cycle.
         # Autograd retains tensors required by the stored active losses.
         builders.clear()
+        encoded_builders.clear()
         tensors.clear()
 
     def getLosses(self):
         return self.lossWrapper
 
     def getDiceLosses(self, pos_flow, neg_flow, labels, meshes):
+        if isinstance(self.diceLoss, EncodedLabelDistanceLoss):
+            pos_grid = self.transformer.getDeformationField(pos_flow)
+            neg_grid = self.transformer.combineMeshesAndFlowField(meshes, neg_flow)
+            image_loss = self.diceLoss(
+                self._reverseBatch(labels), labels,
+                source_grid=self._getOtherSubjectGrid(meshes, neg_flow, pos_grid),
+                target_grid=meshes,
+            )
+            half = len(labels) // 2
+            atlas_loss = pos_flow.new_zeros(())
+            if len(labels) % 2 == 0:
+                atlas_loss = self.diceLoss(
+                    labels[:half], labels[half:], source_grid=neg_grid[:half], target_grid=neg_grid[half:],
+                )
+            return image_loss, atlas_loss
+
         sampledLabels = self.transformer.sampleImage(
             labels, meshes, interpolationType="nearest"
         )

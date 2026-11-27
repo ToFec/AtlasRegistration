@@ -3,6 +3,7 @@ import torch
 import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 import atlas_utils
 
 ###############################################################################
@@ -93,6 +94,133 @@ class AbstractLabelLoss(nn.Module):
 
     def forward(self, input, target):
         pass
+
+
+class EncodedLabelDistanceLoss(AbstractLabelLoss):
+    """Categorical correspondence and fractional-distance loss, decoded before sampling.
+
+    Volumes contain label + 1 + normalized distance in one channel. Grids use
+    (B, 3, X, Y, Z) normalized index coordinates, align_corners=True, and border
+    padding, like Transformation.sampleImage. Either volume can be a list of
+    (1, X, Y, Z) tensors. An omitted grid means an already aligned, unwarped
+    volume, not a trilinearly interpolated encoded volume.
+
+    At each output point the loss is the expected corner-pair cost: a categorical
+    mismatch costs label_weight; a match costs distance_weight times the squared
+    fractional-distance difference. Each anchor label receives equal weight per
+    sample, averaged over the two anchor directions. Background is label zero.
+    Chunk checkpointing bounds saved sampling intermediates independently of
+    the number of labels. This is a local surrogate, not ASSD or a topology loss.
+    """
+
+    def __init__(self, label_weight=1.0, distance_weight=0.25, chunk_size=8192):
+        super().__init__()
+        if not np.isfinite(label_weight) or label_weight <= 0:
+            raise ValueError("label_weight must be finite and positive")
+        if not np.isfinite(distance_weight) or not 0 <= distance_weight < label_weight:
+            raise ValueError("distance_weight must be nonnegative and smaller than label_weight")
+        if not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        self.label_weight = label_weight
+        self.distance_weight = distance_weight
+        self.chunk_size = chunk_size
+
+    @staticmethod
+    def _volume(volumes, batch_index):
+        volume = volumes[batch_index]
+        if volume.ndim != 4 or volume.shape[0] != 1 or not volume.is_floating_point():
+            raise ValueError("Encoded volumes must have shape (B, 1, X, Y, Z) or be a list of (1, X, Y, Z) floats")
+        return volume[0]
+
+    @staticmethod
+    def _corners(volume, grid, start, stop):
+        flat_volume = volume.reshape(-1)
+        if grid is None:
+            encoded = flat_volume[start:stop][None]
+            weights = torch.ones_like(encoded)
+        else:
+            sizes = grid.new_tensor(volume.shape)[:, None]
+            position = (grid.clamp(-1, 1) + 1) * ((sizes - 1) / 2)
+            lower = position.floor().long()
+            fraction = position - lower
+            values, corner_weights = [], []
+            for first in (0, 1):
+                for second in (0, 1):
+                    for third in (0, 1):
+                        offsets = lower.new_tensor((first, second, third))[:, None]
+                        indices = torch.minimum(lower + offsets, (sizes.long() - 1))
+                        flat_indices = (indices[0] * volume.shape[1] + indices[1]) * volume.shape[2] + indices[2]
+                        values.append(flat_volume[flat_indices])
+                        corner_weights.append(torch.where(offsets.bool(), fraction, 1 - fraction).prod(dim=0))
+            encoded = torch.stack(values)
+            weights = torch.stack(corner_weights)
+        integer = encoded.floor()
+        return integer - 1, encoded - integer, weights
+
+    def _chunk_loss(self, source, target, source_grid, target_grid, weights, start, stop):
+        source_labels, source_distance, source_weights = self._corners(source, source_grid, start, stop)
+        target_labels, target_distance, target_weights = self._corners(target, target_grid, start, stop)
+        matching = source_labels[:, None] == target_labels[None, :]
+        distance = (source_distance[:, None] - target_distance[None, :]).square()
+        cost = torch.where(matching, self.distance_weight * distance, self.label_weight)
+        probability = source_weights[:, None] * target_weights[None, :]
+        return ((probability * cost).sum(dim=(0, 1)) * weights).sum()
+
+    def _anchor_weights(self, volume, grid, shape, mask):
+        with torch.no_grad():
+            if grid is None:
+                encoded = volume.reshape(-1)
+            else:
+                encoded = F.grid_sample(
+                    volume[None, None], grid.reshape(1, 3, *shape).movedim(1, -1).flip(-1),
+                    mode="nearest", padding_mode="border", align_corners=True,
+                ).reshape(-1)
+            labels = encoded.floor() - 1
+            active = torch.ones_like(labels, dtype=torch.bool) if mask is None else mask.bool()
+            if self.ignoreBackground:
+                active = active & (labels != 0)
+            weights = torch.zeros_like(encoded)
+            if active.any():
+                unique, inverse, counts = torch.unique(labels[active], return_inverse=True, return_counts=True)
+                weights[active] = 1 / (counts[inverse].to(encoded.dtype) * unique.numel())
+            return weights
+
+    def forward(self, source, target, mask=None, source_grid=None, target_grid=None):
+        batch_size = len(source)
+        if batch_size == 0 or len(target) != batch_size:
+            raise ValueError("Source and target batches must be nonempty and have the same length")
+        for grid in (source_grid, target_grid):
+            if grid is not None and (grid.ndim != 5 or grid.shape[:2] != (batch_size, 3)):
+                raise ValueError("Sampling grids must have shape (B, 3, X, Y, Z)")
+        losses = []
+        for batch_index in range(batch_size):
+            source_volume = self._volume(source, batch_index).contiguous()
+            target_volume = self._volume(target, batch_index).contiguous()
+            source_shape = source_volume.shape if source_grid is None else source_grid.shape[2:]
+            target_shape = target_volume.shape if target_grid is None else target_grid.shape[2:]
+            if source_shape != target_shape:
+                raise ValueError("Sampled source and target shapes must agree")
+            source_coordinates = None if source_grid is None else source_grid[batch_index].reshape(3, -1)
+            target_coordinates = None if target_grid is None else target_grid[batch_index].reshape(3, -1)
+            sample_mask = None
+            if mask is not None:
+                sample_mask = torch.broadcast_to(mask, (batch_size, 1, *source_shape))[batch_index].reshape(-1)
+            weights = (
+                self._anchor_weights(source_volume, source_coordinates, source_shape, sample_mask)
+                + self._anchor_weights(target_volume, target_coordinates, target_shape, sample_mask)
+            ) / 2
+            weights = weights / weights.sum().clamp_min(torch.finfo(weights.dtype).eps)
+            sample_loss = source_volume.reshape(-1)[0] * 0 + target_volume.reshape(-1)[0] * 0
+            for start in range(0, weights.numel(), self.chunk_size):
+                stop = min(start + self.chunk_size, weights.numel())
+                source_chunk = None if source_coordinates is None else source_coordinates[:, start:stop]
+                target_chunk = None if target_coordinates is None else target_coordinates[:, start:stop]
+                sample_loss = sample_loss + checkpoint(
+                    self._chunk_loss, source_volume, target_volume, source_chunk, target_chunk,
+                    weights[start:stop], start, stop, use_reentrant=False,
+                )
+            losses.append(sample_loss)
+        return torch.stack(losses).mean()
 
 
 class NCCLoss(AbstractLabelLoss):
@@ -955,6 +1083,7 @@ class LossFactory(object):
         "SSD": MSELoss,
         "MSE": MSELoss,
         "NCC": NCCLoss,
+        "EncodedLabelDistance": EncodedLabelDistanceLoss,
         "NCC2": NCCLoss2,
         "LNCC": LNCCLoss,
         "BendingEnergy": BendingEnergyLoss,
