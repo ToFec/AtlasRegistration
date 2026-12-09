@@ -12,9 +12,15 @@ from numpy import power
 class ScalingAndSquaring(nn.Module):
     def __init__(self, num_steps=0):
         super(ScalingAndSquaring, self).__init__()
-        self.num_steps = num_steps
-        self.scale = 1.0 / (2**self.num_steps)
+        self.set_num_steps(num_steps)
         self.bilinear = imageTransformation.Transformation()
+
+    def set_num_steps(self, num_steps):
+        """Update the composition count and initial velocity scale together."""
+        if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 0:
+            raise ValueError("scalingAndSquaringIterations must be a nonnegative integer")
+        self.num_steps = num_steps
+        self.scale = 2.0 ** (-num_steps)
 
     def forward(self, flow):
         pos_flow = flow * self.scale

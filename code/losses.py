@@ -105,10 +105,12 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
     (1, X, Y, Z) tensors. An omitted grid means an already aligned, unwarped
     volume, not a trilinearly interpolated encoded volume.
 
-    At each output point the loss is the expected corner-pair cost: a categorical
-    mismatch costs label_weight; a match costs distance_weight times the squared
-    fractional-distance difference. Each anchor label receives equal weight per
-    sample, averaged over the two anchor directions. Background is label zero.
+    The categorical term is half the squared distance between interpolated
+    label-membership vectors, computed without materializing one-hot channels.
+    The distance term compares label-conditioned interpolated mean distances,
+    weighted by the product of source and target memberships for each label.
+    Each anchor label receives equal weight per sample,
+    averaged over the two anchor directions. Background is label zero.
     Chunk checkpointing bounds saved sampling intermediates independently of
     the number of labels. This is a local surrogate, not ASSD or a topology loss.
     """
@@ -161,10 +163,30 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
         source_labels, source_distance, source_weights = self._corners(source, source_grid, start, stop)
         target_labels, target_distance, target_weights = self._corners(target, target_grid, start, stop)
         matching = source_labels[:, None] == target_labels[None, :]
-        distance = (source_distance[:, None] - target_distance[None, :]).square()
-        cost = torch.where(matching, self.distance_weight * distance, self.label_weight)
         probability = source_weights[:, None] * target_weights[None, :]
-        return ((probability * cost).sum(dim=(0, 1)) * weights).sum()
+        cross_membership = (probability * matching).sum(dim=(0, 1))
+        source_norm = self._membership_squared_norm(source_labels, source_weights)
+        target_norm = self._membership_squared_norm(target_labels, target_weights)
+        categorical = (0.5 * (source_norm + target_norm) - cross_membership).clamp_min(0)
+        source_mean = self._conditional_distance(source_labels, source_distance, source_weights)
+        target_mean = self._conditional_distance(target_labels, target_distance, target_weights)
+        distance = (source_mean[:, None] - target_mean[None, :]).square()
+        distance_loss = (probability * matching * distance).sum(dim=(0, 1))
+        return ((self.label_weight * categorical + self.distance_weight * distance_loss) * weights).sum()
+
+    @staticmethod
+    def _conditional_distance(labels, distances, weights):
+        matching = labels[:, None] == labels[None, :]
+        label_weights = matching * weights[None, :]
+        membership = label_weights.sum(dim=1)
+        numerator = (label_weights * distances[None, :]).sum(dim=1)
+        denominator = torch.where(membership > 0, membership, torch.ones_like(membership))
+        return numerator / denominator
+
+    @staticmethod
+    def _membership_squared_norm(labels, weights):
+        matching = labels[:, None] == labels[None, :]
+        return (weights[:, None] * weights[None, :] * matching).sum(dim=(0, 1))
 
     def _anchor_weights(self, volume, grid, shape, mask):
         with torch.no_grad():

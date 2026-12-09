@@ -56,6 +56,8 @@ class EncodedLabelDistanceTests(unittest.TestCase):
         self.assertAlmostEqual(float(self.loss(source, source + 0.5)), 0.0625)
 
     def test_label_permutation_preserves_loss_and_grid_gradients(self):
+        self.source = self.source.floor() + torch.rand_like(self.source) * 0.75
+        self.target = self.target.floor() + torch.rand_like(self.target) * 0.75
         original = self.loss(self.source, self.target, source_grid=self.grid, target_grid=self.other_grid)
         permuted = self.loss(
             self.renumber(self.source), self.renumber(self.target),
@@ -68,13 +70,15 @@ class EncodedLabelDistanceTests(unittest.TestCase):
             torch.testing.assert_close(original_value, permuted_value)
 
     def test_dense_one_hot_reference_for_two_grids(self):
+        self.source = self.source.floor() + torch.rand_like(self.source) * 0.75
+        self.target = self.target.floor() + torch.rand_like(self.target) * 0.75
         def sample(volume, grid):
             return functional.grid_sample(
                 volume, grid.movedim(1, -1).flip(-1), align_corners=True, padding_mode="border"
             )
 
-        correct = torch.zeros(1, 1, 2, 2, 2, dtype=torch.double)
-        distance = torch.zeros_like(correct)
+        categorical = torch.zeros(1, 1, 2, 2, 2, dtype=torch.double)
+        distance = torch.zeros_like(categorical)
         for label in range(4):
             source_mask = (self.source.floor() - 1 == label).double()
             target_mask = (self.target.floor() - 1 == label).double()
@@ -82,13 +86,12 @@ class EncodedLabelDistanceTests(unittest.TestCase):
             target_fraction = self.target - self.target.floor()
             source_probability = sample(source_mask, self.grid)
             target_probability = sample(target_mask, self.other_grid)
-            correct = correct + source_probability * target_probability
-            distance = distance + (
-                sample(source_mask * source_fraction.square(), self.grid) * target_probability
-                + source_probability * sample(target_mask * target_fraction.square(), self.other_grid)
-                - 2 * sample(source_mask * source_fraction, self.grid)
-                * sample(target_mask * target_fraction, self.other_grid)
-            )
+            categorical = categorical + 0.5 * (source_probability - target_probability).square()
+            source_denominator = torch.where(source_probability > 0, source_probability, 1)
+            target_denominator = torch.where(target_probability > 0, target_probability, 1)
+            source_mean = sample(source_mask * source_fraction, self.grid) / source_denominator
+            target_mean = sample(target_mask * target_fraction, self.other_grid) / target_denominator
+            distance = distance + source_probability * target_probability * (source_mean - target_mean).square()
         anchor_weights = []
         for volume, grid in ((self.source, self.grid), (self.target, self.other_grid)):
             nearest = functional.grid_sample(
@@ -100,7 +103,7 @@ class EncodedLabelDistanceTests(unittest.TestCase):
                 selected = nearest == label
                 weight[selected] = 1 / (selected.sum() * len(unique))
             anchor_weights.append(weight)
-        expected = ((1 - correct + 0.25 * distance) * sum(anchor_weights) / 2).sum()
+        expected = ((categorical + 0.25 * distance) * sum(anchor_weights) / 2).sum()
         actual = self.loss(self.source, self.target, source_grid=self.grid, target_grid=self.other_grid)
         torch.testing.assert_close(actual, expected)
         for actual_gradient, expected_gradient in zip(
@@ -110,6 +113,8 @@ class EncodedLabelDistanceTests(unittest.TestCase):
             torch.testing.assert_close(actual_gradient, expected_gradient)
 
     def test_grid_gradcheck(self):
+        self.source = self.source.floor() + torch.rand_like(self.source) * 0.75
+        self.target = self.target.floor() + torch.rand_like(self.target) * 0.75
         self.assertTrue(torch.autograd.gradcheck(
             lambda source_grid, target_grid: self.loss(
                 self.source, self.target, source_grid=source_grid, target_grid=target_grid
@@ -147,9 +152,11 @@ class EncodedLabelDistanceTests(unittest.TestCase):
         fraction = self.source - self.source.floor()
         grid = self.grid.movedim(1, -1).flip(-1)
         membership = functional.grid_sample(source_mask, grid, align_corners=True, padding_mode="border")
-        distance = functional.grid_sample(
-            source_mask * (fraction - 0.375).square(), grid, align_corners=True, padding_mode="border"
+        distance_numerator = functional.grid_sample(
+            source_mask * fraction, grid, align_corners=True, padding_mode="border"
         )
+        denominator = torch.where(membership > 0, membership, 1)
+        distance = membership * (distance_numerator / denominator - 0.375).square()
         actual = self.loss(self.source, target, source_grid=self.grid)
         nearest = functional.grid_sample(
             self.source, grid, mode="nearest", align_corners=True, padding_mode="border"
@@ -159,8 +166,129 @@ class EncodedLabelDistanceTests(unittest.TestCase):
             selected = nearest == label
             source_weights[selected] = 1 / (selected.sum() * nearest.unique().numel())
         target_weights = torch.ones_like(target) / target.numel()
-        expected = ((1 - membership + 0.25 * distance) * (source_weights + target_weights) / 2).sum()
+        categorical = torch.zeros_like(membership)
+        for label in range(4):
+            label_membership = functional.grid_sample(
+                (self.source.floor() - 1 == label).double(), grid,
+                align_corners=True, padding_mode="border",
+            )
+            categorical = categorical + 0.5 * (label_membership - float(label == 1)).square()
+        expected = ((categorical + 0.25 * distance) * (source_weights + target_weights) / 2).sum()
         torch.testing.assert_close(actual, expected)
+
+    def test_identical_mixed_memberships_have_zero_categorical_loss_and_gradient(self):
+        loss = loss_module.EncodedLabelDistanceLoss(distance_weight=0, chunk_size=3)
+        source_grid = self.grid.detach().clone().requires_grad_()
+        target_grid = self.grid.detach().clone().requires_grad_()
+        value = loss(self.source, self.source, source_grid=source_grid, target_grid=target_grid)
+        self.assertAlmostEqual(float(value.detach()), 0, places=12)
+        for gradient in torch.autograd.grad(value, (source_grid, target_grid)):
+            torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
+
+    def test_identical_boundary_mixtures_do_not_sharpen(self):
+        volume = torch.tensor([2.25, 3.25], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        for fraction in (0.1, 0.25, 0.5, 0.75, 0.9):
+            with self.subTest(fraction=fraction):
+                source_grid = torch.tensor([2 * fraction - 1, 0, 0], dtype=torch.double).reshape(1, 3, 1, 1, 1).requires_grad_()
+                target_grid = source_grid.detach().clone().requires_grad_()
+                value = self.loss(volume, volume, source_grid=source_grid, target_grid=target_grid)
+                self.assertAlmostEqual(float(value.detach()), 0, places=12)
+                for gradient in torch.autograd.grad(value, (source_grid, target_grid)):
+                    torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
+
+    def test_boundary_misalignment_has_restoring_gradients(self):
+        volume = torch.tensor([2.25, 3.25], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        source_grid = torch.tensor([-0.4, 0, 0], dtype=torch.double).reshape(1, 3, 1, 1, 1).requires_grad_()
+        target_grid = torch.tensor([0.4, 0, 0], dtype=torch.double).reshape(1, 3, 1, 1, 1).requires_grad_()
+        value = self.loss(volume, volume, source_grid=source_grid, target_grid=target_grid)
+        self.assertAlmostEqual(float(value.detach()), 0.16)
+        source_gradient, target_gradient = torch.autograd.grad(value, (source_grid, target_grid))
+        self.assertLess(float(source_gradient.flatten()[0]), 0)
+        self.assertGreater(float(target_gradient.flatten()[0]), 0)
+
+    def test_interdigitating_3d_structures_recover_small_translation(self):
+        shape = (12, 12, 8)
+        first, second, third = torch.meshgrid(
+            *(torch.arange(size) for size in shape), indexing="ij"
+        )
+        labels = torch.where(first < 5 + 2 * ((second // 2) % 2), 1, 2)
+        labels = torch.where(third >= 4, labels + 19, labels)
+        volume = labels[None, None].double() + 1.25
+        reference_grid = torch.stack(torch.meshgrid(
+            *(torch.linspace(-0.85, 0.85, size, dtype=torch.double) for size in shape), indexing="ij"
+        ))[None]
+        loss = loss_module.EncodedLabelDistanceLoss(chunk_size=128)
+        for initial_shift in (-0.035, 0.035):
+            with self.subTest(initial_shift=initial_shift):
+                shift = torch.tensor(initial_shift, dtype=torch.double, requires_grad=True)
+                optimizer = torch.optim.SGD([shift], lr=0.02)
+                direction = torch.zeros_like(reference_grid)
+                direction[:, 0] = 1
+                initial_loss = None
+                for iteration in range(60):
+                    optimizer.zero_grad()
+                    value = loss(volume, volume, source_grid=reference_grid + shift * direction, target_grid=reference_grid)
+                    if initial_loss is None:
+                        initial_loss = float(value.detach())
+                    value.backward()
+                    optimizer.step()
+                self.assertLess(abs(float(shift.detach())), abs(initial_shift) * 0.05)
+                self.assertLess(float(value.detach()), initial_loss * 0.01)
+
+    def test_identical_variable_distance_mixtures_have_zero_full_loss_and_gradients(self):
+        volume = torch.tensor([2.125, 2.625], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        source_grid = torch.zeros(1, 3, 1, 1, 1, dtype=torch.double, requires_grad=True)
+        target_grid = source_grid.detach().clone().requires_grad_()
+        value = self.loss(volume, volume, source_grid=source_grid, target_grid=target_grid)
+        self.assertAlmostEqual(float(value.detach()), 0, places=12)
+        for gradient in torch.autograd.grad(value, (source_grid, target_grid)):
+            torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
+
+    def test_identical_multilabel_variable_distances_have_zero_full_loss(self):
+        volume = self.source.floor() + torch.rand_like(self.source) * 0.75
+        source_grid = self.grid.detach().clone().requires_grad_()
+        target_grid = self.grid.detach().clone().requires_grad_()
+        value = self.loss(volume, volume, source_grid=source_grid, target_grid=target_grid)
+        self.assertAlmostEqual(float(value.detach()), 0, places=12)
+        for gradient in torch.autograd.grad(value, (source_grid, target_grid)):
+            torch.testing.assert_close(gradient, torch.zeros_like(gradient), atol=1e-12, rtol=0)
+
+    def test_label_conditioned_distance_known_offset_and_membership_weight(self):
+        source = torch.tensor([2.125, 2.625], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        target = torch.tensor([2.25, 2.75], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        grid = torch.zeros(1, 3, 1, 1, 1, dtype=torch.double)
+        value = self.loss(source, target, source_grid=grid, target_grid=grid)
+        self.assertAlmostEqual(float(value), 0.25 * 0.125 ** 2)
+        mixed_source = torch.tensor([2.25, 3.875], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        fixed_target = torch.tensor([2.75], dtype=torch.double).reshape(1, 1, 1, 1, 1)
+        value = self.loss(mixed_source, fixed_target, source_grid=grid)
+        self.assertAlmostEqual(float(value), 0.25 + 0.25 * 0.5 * 0.5 ** 2)
+
+    def test_distance_ramp_recovers_sampling_position(self):
+        volume = torch.tensor([2.125, 2.875], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        target_grid = torch.tensor([0.2, 0, 0], dtype=torch.double).reshape(1, 3, 1, 1, 1)
+        coordinate = torch.tensor(-0.4, dtype=torch.double, requires_grad=True)
+        optimizer = torch.optim.SGD([coordinate], lr=2.0)
+        initial_loss = None
+        for iteration in range(40):
+            optimizer.zero_grad()
+            source_grid = torch.stack((coordinate, coordinate * 0, coordinate * 0)).reshape(1, 3, 1, 1, 1)
+            value = self.loss(volume, volume, source_grid=source_grid, target_grid=target_grid)
+            if initial_loss is None:
+                initial_loss = float(value.detach())
+            value.backward()
+            optimizer.step()
+        self.assertLess(abs(float(coordinate.detach()) - 0.2), 0.002)
+        self.assertLess(float(value.detach()), initial_loss * 0.0001)
+
+    def test_zero_and_tiny_memberships_have_finite_gradients(self):
+        volume = torch.tensor([2.125, 3.625], dtype=torch.double).reshape(1, 1, 2, 1, 1)
+        for coordinate in (-1.0, -1.0 + 1e-12, 1.0):
+            grid = torch.tensor([coordinate, 0, 0], dtype=torch.double).reshape(1, 3, 1, 1, 1).requires_grad_()
+            value = self.loss(volume, volume, source_grid=grid, target_grid=grid)
+            self.assertTrue(torch.isfinite(value))
+            gradient = torch.autograd.grad(value, grid)[0]
+            self.assertTrue(torch.isfinite(gradient).all())
 
     def test_border_padding_and_singleton_axes(self):
         source = torch.tensor([[[[[2.25, 3.25]]]]], dtype=torch.double)

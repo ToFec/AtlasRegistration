@@ -182,6 +182,17 @@ def getModelAndData(config, stageType):
     model = AtlasModule.load_from_checkpoint(checkPointPath)
 
     network = model.net
+    integration_steps = config.getParam("scalingAndSquaringIterations")
+    if integration_steps is not None:
+        integrator = getattr(network, "scaleAndSquare", None)
+        if integrator is None:
+            raise ValueError("Loaded network does not support scaling-and-squaring")
+        previous_steps = integrator.num_steps
+        integrator.set_num_steps(integration_steps)
+        logging.info(
+            "Inference scaling-and-squaring steps: %s -> %s",
+            previous_steps, integrator.num_steps,
+        )
     newShape = network.getShapeForModel(config.getParam("registrationGridsize"))
     config.setParam("registrationGridsize", newShape.tolist())
 
@@ -418,7 +429,7 @@ def runTraining(config, resume: str = None):
         profiler=profiler,
         detect_anomaly=detect_anomaly,
         deterministic="warn",
-        check_val_every_n_epoch=1500,
+        check_val_every_n_epoch=5,
         max_epochs=config.getParam("epochs"),
     )
 
