@@ -4,7 +4,7 @@ Created on Apr 28, 2023
 @author: fechter
 """
 
-from losses import LossFactory, EncodedLabelDistanceLoss
+from losses import LossFactory, EncodedLabelDistanceLoss, LocalNCCLoss, ForegroundInverseConsistencyLoss, ForegroundJacobianLowerBoundLoss
 from imageTransformation import Transformation
 import torch
 from LossWrapper import LossWrapper
@@ -13,6 +13,7 @@ from LossWrapper import LossWrapper
 class LossCalculator:
     def __init__(self, config):
         self.transformer = Transformation()
+        self.labelsAreEncodedDistances = bool(config.getParam("convertToDistanceMaps"))
 
         self.lossWrapper = LossWrapper()
 
@@ -31,7 +32,8 @@ class LossCalculator:
         sim_factor = config.getParam("similarityFactor")
         if sim_factor is not None and sim_factor != 0.0:
             similartiyLossName = config.getParam("similarityLoss")
-            self.similarityLoss = LossFactory.lossMap[similartiyLossName]()
+            options = (config.getParam("localNCCOptions") or {}) if similartiyLossName == "LocalNCC" else {}
+            self.similarityLoss = LossFactory.lossMap[similartiyLossName](**options)
             self.lossWrapper.setLossFactor("sim_loss", sim_factor)
         else:
             self.similarityLoss = LossFactory.lossMap["Dummy"]()
@@ -109,6 +111,14 @@ class LossCalculator:
         self.defFieldInverseConsistencyLoss = LossFactory.lossMap[
             "MissingCorrespondences"
         ](self.transformer)
+        inverse_name = config.getParam("inverseConsistencyLoss")
+        if inverse_name == "ForegroundInverseConsistency":
+            self.defFieldInverseConsistencyLoss = ForegroundInverseConsistencyLoss(
+                config.getParam("registrationGridSpacing"),
+                **(config.getParam("inverseConsistencyOptions") or {}),
+            )
+        elif inverse_name not in (None, "MissingCorrespondences"):
+            raise ValueError("Unknown inverseConsistencyLoss: " + str(inverse_name))
 
         jacobianLossFactor = config.getParam("jacobianLossFactor")
         if jacobianLossFactor is not None:
@@ -117,6 +127,13 @@ class LossCalculator:
         self.defFieldJacobianLoss = LossFactory.lossMap["JacobianLoss"](
             registrationGridsize
         )
+        jacobian_name = config.getParam("jacobianLoss")
+        if jacobian_name == "ForegroundJacobianLowerBound":
+            self.defFieldJacobianLoss = ForegroundJacobianLowerBoundLoss(
+                **(config.getParam("jacobianLossOptions") or {})
+            )
+        elif jacobian_name not in (None, "JacobianLoss"):
+            raise ValueError("Unknown jacobianLoss: " + str(jacobian_name))
 
         maximalDistanceForDitanceMaps = None
         if config.getParam("convertToDistanceMaps") is not None and config.getParam(
@@ -173,11 +190,52 @@ class LossCalculator:
 
     def _getImageSpaceSimilarityLoss(self, imgs0, imgs1, mask=None):
         imgSpaceSimLoss = self.similarityLoss(imgs0, imgs1, mask)
+        if isinstance(self.similarityLoss, LocalNCCLoss):
+            return imgSpaceSimLoss
         return imgSpaceSimLoss / imgs0.shape[0]
+
+    def _intensityForegroundMask(self, atlasLabels, labels, meshes, atlas_grid):
+        if not isinstance(self.similarityLoss, LocalNCCLoss) or not self.similarityLoss.foreground_mask:
+            return None
+        with torch.no_grad():
+            source = self.transformer.sampleImage(atlasLabels, atlas_grid, interpolationType="nearest")
+            target = self.transformer.sampleImage(labels, meshes, interpolationType="nearest")
+            if self.labelsAreEncodedDistances:
+                source, target = source.floor() - 1, target.floor() - 1
+                return (source > 0) & (target > 0)
+            if source.shape[1] > 1:
+                return (source.argmax(1, keepdim=True) > 0) & (target.argmax(1, keepdim=True) > 0)
+            raise ValueError("LocalNCC foreground masking requires encoded distance maps or one-hot labels")
 
     def getLoss(self):
         lossValues = self.getLosses()
         return sum(lossValues)
+
+    def _inverseConsistencyLoss(self, pos_flow, neg_flow, labels, meshes, atlasLabels):
+        if not isinstance(self.defFieldInverseConsistencyLoss, ForegroundInverseConsistencyLoss):
+            return self.defFieldInverseConsistencyLoss(pos_flow, neg_flow)
+        subject_foreground, atlas_foreground = self._fixedForegroundMasks(labels, meshes, atlasLabels)
+        return self.defFieldInverseConsistencyLoss(pos_flow, neg_flow, subject_foreground, atlas_foreground)
+
+    def _fixedForegroundMasks(self, labels, meshes, atlasLabels):
+        with torch.no_grad():
+            subject = self.transformer.sampleImage(labels, meshes, interpolationType="nearest")
+            if self.labelsAreEncodedDistances:
+                subject = subject.floor() - 1
+                atlas = atlasLabels.floor() - 1
+            elif subject.shape[1] > 1:
+                subject = subject.argmax(1, keepdim=True)
+                atlas = atlasLabels.argmax(1, keepdim=True)
+            else:
+                subject, atlas = subject, atlasLabels
+            subject_foreground, atlas_foreground = subject > 0, atlas > 0
+        return subject_foreground, atlas_foreground
+
+    def _jacobianLoss(self, pos_flow, neg_flow, labels, meshes, atlasLabels):
+        if not isinstance(self.defFieldJacobianLoss, ForegroundJacobianLowerBoundLoss):
+            return self.defFieldJacobianLoss(pos_flow)
+        foregrounds = self._fixedForegroundMasks(labels, meshes, atlasLabels)
+        return self.defFieldJacobianLoss(pos_flow, neg_flow, *foregrounds)
 
     def calculateLoss(
         self,
@@ -228,6 +286,9 @@ class LossCalculator:
                 get_tensor("posDeformationField"), neg_flow, labels, meshes
             ),
             "sampledImages": lambda: self.transformer.sampleImage(images, meshes),
+            "intensityForegroundMask": lambda: self._intensityForegroundMask(
+                atlasLabels, labels, meshes, get_tensor("posDeformationFieldAtlas")
+            ),
             "sampledLabels": lambda: self.transformer.sampleImage(
                 labels, meshes, interpolationType="nearest"
             ),
@@ -241,20 +302,24 @@ class LossCalculator:
                 "labelSimilarityLoss": lambda: self.diceLoss(
                     atlasLabels, labels,
                     source_grid=get_tensor("posDeformationFieldAtlas"), target_grid=meshes,
+                    source_base_grid=atlasMeshes, target_base_grid=meshes,
                 ),
                 "labelSimilarityLossAtlasSpace": lambda: self.diceLoss(
                     labels, atlasLabels, source_grid=get_tensor("negDeformationFieldImages"),
+                    source_base_grid=meshes,
                 ),
                 "imgSpaceLabelLoss": lambda: self.diceLoss(
                     self._reverseBatch(labels), labels,
                     source_grid=self._getOtherSubjectGrid(
                         meshes, neg_flow, get_tensor("posDeformationField")
                     ), target_grid=meshes,
+                    source_base_grid=self._reverseBatch(meshes), target_base_grid=meshes,
                 ),
                 "atlasSpaceLabelLoss": lambda: self.diceLoss(
                     labels[:half], labels[half:],
                     source_grid=get_tensor("negDeformationFieldImages")[:half],
                     target_grid=get_tensor("negDeformationFieldImages")[half:],
+                    source_base_grid=meshes[:half], target_base_grid=meshes[half:],
                 ),
             }
 
@@ -275,7 +340,8 @@ class LossCalculator:
         set_active_loss(
             "sim_loss",
             lambda: self._getImageSpaceSimilarityLoss(
-                get_tensor("warpedAtlas"), get_tensor("sampledImages")
+                get_tensor("warpedAtlas"), get_tensor("sampledImages"),
+                get_tensor("intensityForegroundMask"),
             ),
         )
 
@@ -328,11 +394,11 @@ class LossCalculator:
 
         set_active_loss(
             "defFieldInverseConsistencyLoss",
-            lambda: self.defFieldInverseConsistencyLoss(pos_flow, neg_flow),
+            lambda: self._inverseConsistencyLoss(pos_flow, neg_flow, labels, meshes, atlasLabels),
         )
         set_active_loss(
             "jacobianLoss",
-            lambda: self.defFieldJacobianLoss(pos_flow),
+            lambda: self._jacobianLoss(pos_flow, neg_flow, labels, meshes, atlasLabels),
         )
 
         # Break the get_tensor -> builders -> lambdas -> get_tensor cycle.
@@ -352,12 +418,14 @@ class LossCalculator:
                 self._reverseBatch(labels), labels,
                 source_grid=self._getOtherSubjectGrid(meshes, neg_flow, pos_grid),
                 target_grid=meshes,
+                source_base_grid=self._reverseBatch(meshes), target_base_grid=meshes,
             )
             half = len(labels) // 2
             atlas_loss = pos_flow.new_zeros(())
             if len(labels) % 2 == 0:
                 atlas_loss = self.diceLoss(
                     labels[:half], labels[half:], source_grid=neg_grid[:half], target_grid=neg_grid[half:],
+                    source_base_grid=meshes[:half], target_base_grid=meshes[half:],
                 )
             return image_loss, atlas_loss
 

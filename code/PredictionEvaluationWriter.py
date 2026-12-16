@@ -16,6 +16,21 @@ import SimpleITK as sitk
 
 
 class PredictionEvaluationWriter(Callback):
+    inverseConsistencyColumns = [
+        f"{direction} IC {statistic}"
+        for direction in ("Pos Then Neg", "Neg Then Pos")
+        for statistic in ("Mean (mm)", "P95 (mm)", "Max (mm)", "Valid Fraction")
+    ]
+    foregroundInverseConsistencyColumns = [
+        f"{direction} IC Foreground {statistic}"
+        for direction in ("Pos Then Neg", "Neg Then Pos")
+        for statistic in (
+            "Mean (mm)", "P95 (mm)", "Max (mm)", "Valid Fraction", "Valid Voxels",
+            "Residual vs Jacobian Pearson r", "Residual vs Abs Jacobian Minus One Pearson r",
+            "FoF", "Folded Voxels", "Folded Mean (mm)", "Nonfolded Mean (mm)",
+        )
+    ]
+
     def __init__(self, config):
         # super().__init__(write_interval)
         self.output_dir = config.getParam("outputPath")
@@ -52,6 +67,68 @@ class PredictionEvaluationWriter(Callback):
         self.finalResultList = []
         self.header = None
         self.meshSpacing = config.getParam("registrationGridSpacing")
+
+    @torch.no_grad()
+    def _getInverseConsistencyValues(self, pos_flow, neg_flow, foregrounds=None, jacobians=None):
+        """Summarize u(x)+v(x+u(x)) and its reverse on the registration grid."""
+        scale = pos_flow.new_tensor([
+            (size - 1) * spacing / 2
+            for size, spacing in zip(pos_flow.shape[2:], self.meshSpacing)
+        ]).reshape(1, 3, 1, 1, 1)
+        values = []
+        foreground_values = []
+        for direction, (first, second) in enumerate(((pos_flow, neg_flow), (neg_flow, pos_flow))):
+            grid = self.transformer.getDeformationField(first)
+            valid = torch.isfinite(grid).all(dim=1) & (grid.abs() <= 1).all(dim=1)
+            sampled = self.transformer.sampleImage(second, grid, paddMode="zeros")
+            residual = (first + sampled) * scale
+            valid = valid & torch.isfinite(residual).all(dim=1)
+            residual_norm = torch.linalg.vector_norm(residual, dim=1)
+            norms = residual_norm[valid].float()
+            if norms.numel():
+                values.extend([norms.mean().item(), torch.quantile(norms, 0.95).item(), norms.max().item()])
+            else:
+                values.extend([float("nan")] * 3)
+            values.append(valid.float().mean().item())
+            if foregrounds is not None:
+                foreground_values.extend(self._getForegroundConsistencyValues(
+                    residual_norm, valid, foregrounds[direction], jacobians[direction],
+                ))
+        return values + foreground_values
+
+    @staticmethod
+    def _pearsonCorrelation(first, second):
+        if first.numel() < 2:
+            return float("nan")
+        first = first.double() - first.double().mean()
+        second = second.double() - second.double().mean()
+        denominator = torch.linalg.vector_norm(first) * torch.linalg.vector_norm(second)
+        if denominator == 0:
+            return float("nan")
+        return ((first * second).sum() / denominator).clamp(-1, 1).item()
+
+    @classmethod
+    def _getForegroundConsistencyValues(cls, residual_norm, valid, foreground, jacobian):
+        foreground = foreground.reshape_as(valid).bool()
+        jacobian = jacobian.reshape_as(valid)
+        selected = valid & foreground & torch.isfinite(jacobian)
+        residuals = residual_norm[selected].float()
+        determinants = jacobian[selected]
+        foreground_count = foreground.sum().item()
+        count = residuals.numel()
+        coverage = count / foreground_count if foreground_count else float("nan")
+        if not count:
+            return [float("nan")] * 3 + [coverage, 0] + [float("nan")] * 3 + [0] + [float("nan")] * 2
+        folded = determinants < 0
+        return [
+            residuals.mean().item(), torch.quantile(residuals, 0.95).item(), residuals.max().item(),
+            coverage, count,
+            cls._pearsonCorrelation(residuals, determinants),
+            cls._pearsonCorrelation(residuals, (determinants - 1).abs()),
+            folded.float().mean().item(), folded.sum().item(),
+            residuals[folded].mean().item() if folded.any() else float("nan"),
+            residuals[~folded].mean().item() if (~folded).any() else float("nan"),
+        ]
 
     @torch.no_grad()
     def _getAtlasLabelDscValues(self, reference, prediction):
@@ -193,6 +270,11 @@ class PredictionEvaluationWriter(Callback):
                 + [
                     str(fractionOfFoldingsPosFlow.item()),
                 ]
+                + [str(value) for value in self._getInverseConsistencyValues(
+                    pos_flow[i, None, ...], neg_flow[i, None, ...],
+                    foregrounds=(sampledLabels[i, None, ...] > 0, atlasLabels[i, None, ...] > 0),
+                    jacobians=(jacobiDetPosFlow, jacobiDetNegFlow),
+                )]
             )
 
             if self.header is None:
@@ -202,6 +284,8 @@ class PredictionEvaluationWriter(Callback):
                     + [f"Atlas Space Dsc Label {label:g}" for label in self.atlasLabelValues]
                     + [f"Img Space Dsc Label {label:g}" for label in self.atlasLabelValues]
                     + ["Img To Atlas FoF", "Atlas To Img FoF"]
+                    + self.inverseConsistencyColumns
+                    + self.foregroundInverseConsistencyColumns
                 )
 
             self.finalResultList.append(result)

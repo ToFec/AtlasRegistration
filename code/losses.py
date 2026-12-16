@@ -115,7 +115,8 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
     the number of labels. This is a local surrogate, not ASSD or a topology loss.
     """
 
-    def __init__(self, label_weight=1.0, distance_weight=0.25, chunk_size=8192):
+    def __init__(self, label_weight=1.0, distance_weight=0.25, chunk_size=8192,
+                 coarse_weight=0.0, coarse_sigmas=(2.0, 4.0), coarse_downsample=2):
         super().__init__()
         if not np.isfinite(label_weight) or label_weight <= 0:
             raise ValueError("label_weight must be finite and positive")
@@ -126,6 +127,17 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
         self.label_weight = label_weight
         self.distance_weight = distance_weight
         self.chunk_size = chunk_size
+        if not np.isfinite(coarse_weight) or coarse_weight < 0:
+            raise ValueError("coarse_weight must be finite and nonnegative")
+        if not isinstance(coarse_downsample, int) or isinstance(coarse_downsample, bool) or coarse_downsample < 1:
+            raise ValueError("coarse_downsample must be a positive integer")
+        if not isinstance(coarse_sigmas, (tuple, list)) or not coarse_sigmas:
+            raise ValueError("coarse_sigmas must be a nonempty sequence")
+        if any(not np.isfinite(sigma) or sigma <= 0 for sigma in coarse_sigmas):
+            raise ValueError("coarse_sigmas must contain finite positive values")
+        self.coarse_weight = coarse_weight
+        self.coarse_sigmas = tuple(coarse_sigmas)
+        self.coarse_downsample = coarse_downsample
 
     @staticmethod
     def _volume(volumes, batch_index):
@@ -207,7 +219,89 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
                 weights[active] = 1 / (counts[inverse].to(encoded.dtype) * unique.numel())
             return weights
 
-    def forward(self, source, target, mask=None, source_grid=None, target_grid=None):
+    @staticmethod
+    def _sample_mask(volume, grid, mode="bilinear"):
+        if grid is None:
+            return volume[None, None]
+        return F.grid_sample(
+            volume[None, None], grid[None].movedim(1, -1).flip(-1),
+            mode=mode, padding_mode="border", align_corners=True,
+        )
+
+    @staticmethod
+    def _smooth_mask(volume, sigma):
+        radius = int(np.ceil(3 * sigma))
+        coordinates = torch.arange(-radius, radius + 1, device=volume.device, dtype=volume.dtype)
+        kernel = torch.exp(-0.5 * (coordinates / sigma).square())
+        kernel = kernel / kernel.sum()
+        for axis in range(3):
+            shape = [1, 1, 1, 1, 1]
+            shape[axis + 2] = kernel.numel()
+            padding = [0, 0, 0, 0, 0, 0]
+            padding[2 * (2 - axis):2 * (2 - axis) + 2] = [radius, radius]
+            volume = F.conv3d(F.pad(volume, padding, mode="replicate"), kernel.reshape(shape))
+        return volume
+
+    @staticmethod
+    def _registration_grid(volume, base_grid, warped_grid, shape):
+        if base_grid is None:
+            if warped_grid is None:
+                axes = [torch.linspace(-1, 1, size, device=volume.device, dtype=volume.dtype) for size in shape]
+                return torch.stack(torch.meshgrid(*axes, indexing="ij"))
+            return F.interpolate(warped_grid[None], size=shape, mode="trilinear", align_corners=True)[0]
+        if min(base_grid.shape[1:]) < 2:
+            raise ValueError("Coarse base grids must have at least two points per axis")
+        origin = base_grid[:, 0, 0, 0]
+        basis = torch.stack((
+            base_grid[:, -1, 0, 0] - origin,
+            base_grid[:, 0, -1, 0] - origin,
+            base_grid[:, 0, 0, -1] - origin,
+        ), dim=1) / 2
+        coordinates = F.interpolate(warped_grid[None], size=shape, mode="trilinear", align_corners=True)[0]
+        return torch.linalg.solve(basis, (coordinates - origin[:, None, None, None]).reshape(3, -1)).reshape(3, *shape) - 1
+
+    def _coarse_label_loss(self, source, target, source_base, target_base,
+                           source_grid, target_grid, label, shape, mask):
+        source_mask = self._sample_mask((source.floor() - 1 == label).to(source.dtype), source_base)
+        target_mask = self._sample_mask((target.floor() - 1 == label).to(target.dtype), target_base)
+        source_coordinates = self._registration_grid(source, source_base, source_grid, shape)
+        target_coordinates = self._registration_grid(target, target_base, target_grid, shape)
+        total = source.reshape(-1)[0] * 0 + target.reshape(-1)[0] * 0
+        for sigma in self.coarse_sigmas:
+            source_coarse = F.interpolate(self._smooth_mask(source_mask, sigma), size=shape, mode="trilinear", align_corners=True)
+            target_coarse = F.interpolate(self._smooth_mask(target_mask, sigma), size=shape, mode="trilinear", align_corners=True)
+            sampled_source = self._sample_mask(source_coarse[0, 0], source_coordinates)
+            sampled_target = self._sample_mask(target_coarse[0, 0], target_coordinates)
+            numerator = ((sampled_source - sampled_target).square() * mask).sum()
+            denominator = ((sampled_source.square() + sampled_target.square()) * mask).sum()
+            total = total + numerator / denominator.clamp_min(1e-6)
+        return total / len(self.coarse_sigmas)
+
+    def _coarse_loss(self, source, target, source_grid, target_grid, source_base, target_base, output_shape, mask):
+        if source_base is None and source.shape != output_shape:
+            raise ValueError("Coarse loss requires source_base_grid for native-sized sources")
+        if target_base is None and target.shape != output_shape:
+            raise ValueError("Coarse loss requires target_base_grid for native-sized targets")
+        shape = tuple(max(2, (size - 1 + self.coarse_downsample - 1) // self.coarse_downsample + 1) for size in output_shape)
+        with torch.no_grad():
+            source_labels = self._sample_mask(source, source_base, mode="nearest").floor() - 1
+            target_labels = self._sample_mask(target, target_base, mode="nearest").floor() - 1
+            labels = torch.unique(torch.cat((source_labels.reshape(-1), target_labels.reshape(-1))))
+            if self.ignoreBackground:
+                labels = labels[labels != 0]
+            coarse_mask = source.new_ones((1, 1, *shape)) if mask is None else F.interpolate(
+                mask.reshape(1, 1, *output_shape).to(source.dtype), size=shape, mode="nearest"
+            )
+        total = source.reshape(-1)[0] * 0 + target.reshape(-1)[0] * 0
+        for label in labels:
+            total = total + checkpoint(
+                self._coarse_label_loss, source, target, source_base, target_base,
+                source_grid, target_grid, label, shape, coarse_mask, use_reentrant=False,
+            )
+        return total / max(labels.numel(), 1)
+
+    def forward(self, source, target, mask=None, source_grid=None, target_grid=None,
+                source_base_grid=None, target_base_grid=None):
         batch_size = len(source)
         if batch_size == 0 or len(target) != batch_size:
             raise ValueError("Source and target batches must be nonempty and have the same length")
@@ -240,6 +334,15 @@ class EncodedLabelDistanceLoss(AbstractLabelLoss):
                 sample_loss = sample_loss + checkpoint(
                     self._chunk_loss, source_volume, target_volume, source_chunk, target_chunk,
                     weights[start:stop], start, stop, use_reentrant=False,
+                )
+            if getattr(self, "coarse_weight", 0.0) > 0:
+                source_base = None if source_base_grid is None else source_base_grid[batch_index]
+                target_base = None if target_base_grid is None else target_base_grid[batch_index]
+                sample_loss = sample_loss + self.coarse_weight * self._coarse_loss(
+                    source_volume, target_volume,
+                    None if source_grid is None else source_grid[batch_index],
+                    None if target_grid is None else target_grid[batch_index],
+                    source_base, target_base, source_shape, sample_mask,
                 )
             losses.append(sample_loss)
         return torch.stack(losses).mean()
@@ -340,6 +443,77 @@ class NCCLoss2(AbstractLabelLoss):
                 dotProd = torch.dot(x, y) + 1
                 results[imgIdx * origImg.shape[0] + chanIdx] = dotProd
         return 1 - (torch.sum(results) / (2 * origImg.shape[0] * origImg.shape[1]))
+
+
+class LocalNCCLoss(nn.Module):
+    """Masked signed local correlation, averaged over valid windows per sample.
+
+    The mask excludes samples from local statistics as well as window centers.
+    Constant/undersupported windows are omitted. Window sizes are registration
+    voxels. Loss is (1-correlation)/2; anticorrelation costs one. Optional clipping
+    limits high-error windows but is not a substitute for a tumour exclusion mask.
+    """
+
+    def __init__(self, window_size=9, min_valid_fraction=0.25, variance_epsilon=1e-5,
+                 foreground_mask=True, max_window_loss=1.0):
+        super().__init__()
+        if isinstance(window_size, int) and not isinstance(window_size, bool):
+            window_size = (window_size,) * 3
+        if not isinstance(window_size, (tuple, list)) or len(window_size) != 3 or any(
+            isinstance(size, bool) or not isinstance(size, int) or size < 3 or size % 2 == 0
+            for size in window_size
+        ):
+            raise ValueError("window_size must be an odd integer >=3 or three such integers")
+        if not np.isfinite(min_valid_fraction) or not 0 < min_valid_fraction <= 1:
+            raise ValueError("min_valid_fraction must be in (0,1]")
+        if not np.isfinite(variance_epsilon) or variance_epsilon <= 0:
+            raise ValueError("variance_epsilon must be finite and positive")
+        if not np.isfinite(max_window_loss) or not 0 < max_window_loss <= 1:
+            raise ValueError("max_window_loss must be in (0,1]")
+        if not isinstance(foreground_mask, bool):
+            raise ValueError("foreground_mask must be boolean")
+        self.window_size = tuple(window_size)
+        self.min_valid_fraction = min_valid_fraction
+        self.variance_epsilon = variance_epsilon
+        self.foreground_mask = foreground_mask
+        self.max_window_loss = max_window_loss
+
+    def _average(self, values):
+        for axis, size in enumerate(self.window_size):
+            kernel = [1, 1, 1]
+            kernel[axis] = size
+            padding = [0] * 6
+            padding[2 * (2 - axis):2 * (2 - axis) + 2] = [size // 2] * 2
+            values = F.avg_pool3d(F.pad(values, padding), kernel_size=kernel, stride=1)
+        return values
+
+    def forward(self, source, target, mask=None):
+        if source.shape != target.shape or source.ndim != 5:
+            raise ValueError("LocalNCC expects matching (B,C,X,Y,Z) tensors")
+        dtype = torch.float64 if source.dtype == torch.float64 else torch.float32
+        source, target = source.to(dtype), target.to(dtype)
+        with torch.no_grad():
+            weights = torch.ones_like(source) if mask is None else torch.broadcast_to(mask, source.shape).to(dtype).detach()
+            if not torch.isfinite(weights).all() or (weights < 0).any() or (weights > 1).any():
+                raise ValueError("LocalNCC mask must be finite and in [0,1]")
+        mass = self._average(weights)
+        denominator = mass.clamp_min(torch.finfo(dtype).eps)
+        source = torch.where(weights > 0, source, 0)
+        target = torch.where(weights > 0, target, 0)
+        source_mean = self._average(source * weights) / denominator
+        target_mean = self._average(target * weights) / denominator
+        source_variance = (self._average(source.square() * weights) / denominator - source_mean.square()).clamp_min(0)
+        target_variance = (self._average(target.square() * weights) / denominator - target_mean.square()).clamp_min(0)
+        covariance = self._average(source * target * weights) / denominator - source_mean * target_mean
+        correlation = covariance / torch.sqrt(
+            source_variance.clamp_min(self.variance_epsilon) * target_variance.clamp_min(self.variance_epsilon)
+        )
+        valid = ((mass >= self.min_valid_fraction) & (weights > 0)
+                 & (source_variance > self.variance_epsilon) & (target_variance > self.variance_epsilon)).detach()
+        window_loss = ((1 - correlation.clamp(-1, 1)) / 2).clamp_max(self.max_window_loss)
+        numerator = (window_loss * valid).flatten(1).sum(1)
+        count = valid.flatten(1).sum(1)
+        return (numerator / count.clamp_min(1)).mean()
 
 
 class LNCCLoss(nn.Module):
@@ -547,6 +721,56 @@ class FocalLoss(nn.Module):
         else:
             loss = batch_loss.sum()
         return loss
+
+
+class ForegroundJacobianLowerBoundLoss(nn.Module):
+    """Mean foreground relu(margin-det(I+du/dx)) squared, in both directions.
+
+    Flows and derivatives use normalized registration coordinates. The determinant
+    equals the physical-space determinant under the shared linear coordinate
+    change, including anisotropic spacing. Centered differences omit outer voxels.
+    """
+
+    def __init__(self, margin=0.05):
+        super().__init__()
+        if isinstance(margin, bool) or not np.isfinite(margin) or not 0 <= margin < 1:
+            raise ValueError("Jacobian margin must be finite and in [0,1)")
+        self.margin = margin
+
+    @staticmethod
+    def determinant(flow):
+        if flow.ndim != 5 or flow.shape[1] != 3 or min(flow.shape[2:]) < 3:
+            raise ValueError("Jacobian flows must have shape (B,3,X,Y,Z) with spatial sizes >=3")
+        dtype = torch.float64 if flow.dtype == torch.float64 else torch.float32
+        flow = flow.to(dtype)
+        derivative_first = (flow[:, :, 2:, 1:-1, 1:-1] - flow[:, :, :-2, 1:-1, 1:-1]) * ((flow.shape[2] - 1) / 4)
+        derivative_second = (flow[:, :, 1:-1, 2:, 1:-1] - flow[:, :, 1:-1, :-2, 1:-1]) * ((flow.shape[3] - 1) / 4)
+        derivative_third = (flow[:, :, 1:-1, 1:-1, 2:] - flow[:, :, 1:-1, 1:-1, :-2]) * ((flow.shape[4] - 1) / 4)
+        return (
+            (1 + derivative_first[:, 0]) * ((1 + derivative_second[:, 1]) * (1 + derivative_third[:, 2])
+                                           - derivative_third[:, 1] * derivative_second[:, 2])
+            - derivative_second[:, 0] * (derivative_first[:, 1] * (1 + derivative_third[:, 2])
+                                        - derivative_third[:, 1] * derivative_first[:, 2])
+            + derivative_third[:, 0] * (derivative_first[:, 1] * derivative_second[:, 2]
+                                       - (1 + derivative_second[:, 1]) * derivative_first[:, 2])
+        )
+
+    def directional_loss(self, flow, foreground):
+        determinant = self.determinant(flow)
+        expected_shape = (flow.shape[0], 1, *flow.shape[2:])
+        if foreground.shape != expected_shape:
+            raise ValueError("Jacobian foreground masks must have shape (B,1,X,Y,Z)")
+        mask = foreground.detach().bool()[:, 0, 1:-1, 1:-1, 1:-1]
+        penalty = F.relu(self.margin - determinant).square()
+        numerator = torch.where(mask, penalty, 0).flatten(1).sum(1)
+        denominator = mask.flatten(1).sum(1)
+        return (numerator / denominator.clamp_min(1)).mean()
+
+    def forward(self, pos_flow, neg_flow, subject_foreground, atlas_foreground):
+        if pos_flow.shape != neg_flow.shape:
+            raise ValueError("Jacobian flows must have matching shapes")
+        return (self.directional_loss(pos_flow, subject_foreground)
+                + self.directional_loss(neg_flow, atlas_foreground)) / 2
 
 
 class JacobianLoss(nn.Module):
@@ -1057,6 +1281,53 @@ class BendingEnergyLoss(nn.Module):
         return d
 
 
+class ForegroundInverseConsistencyLoss(nn.Module):
+    """Bidirectional Huber penalty on valid foreground composition norms in mm."""
+
+    def __init__(self, spacing, delta_mm=1.0):
+        super().__init__()
+        if not isinstance(spacing, (list, tuple)) or len(spacing) != 3 or any(not np.isfinite(value) or value <= 0 for value in spacing):
+            raise ValueError("Inverse-consistency spacing must contain three positive finite values")
+        if not np.isfinite(delta_mm) or delta_mm <= 0:
+            raise ValueError("delta_mm must be finite and positive")
+        self.spacing = tuple(spacing)
+        self.delta_mm = delta_mm
+
+    def forward(self, pos_flow, neg_flow, subject_foreground, atlas_foreground):
+        if pos_flow.shape != neg_flow.shape or pos_flow.ndim != 5 or pos_flow.shape[1] != 3:
+            raise ValueError("Inverse-consistency flows must have matching (B,3,X,Y,Z) shapes")
+        if min(pos_flow.shape[2:]) < 2:
+            raise ValueError("Inverse-consistency grids require at least two points per axis")
+        dtype = torch.float64 if pos_flow.dtype == torch.float64 else torch.float32
+        positive, negative = pos_flow.to(dtype), neg_flow.to(dtype)
+        axes = [torch.linspace(-1, 1, size, device=positive.device, dtype=dtype) for size in positive.shape[2:]]
+        identity = torch.stack(torch.meshgrid(*axes, indexing="ij"))[None]
+        scale = positive.new_tensor([
+            (size - 1) * spacing / 2 for size, spacing in zip(positive.shape[2:], self.spacing)
+        ])[None, :, None, None, None]
+        losses = []
+        for first, second, foreground in (
+            (positive, negative, subject_foreground), (negative, positive, atlas_foreground),
+        ):
+            grid = identity + first
+            with torch.no_grad():
+                valid = (grid.abs() <= 1).all(dim=1, keepdim=True)
+                valid = valid & foreground.detach().bool().reshape_as(valid)
+            sampled = F.grid_sample(
+                second, grid.movedim(1, -1).flip(-1),
+                mode="bilinear", padding_mode="zeros", align_corners=True,
+            )
+            norm = torch.linalg.vector_norm((first + sampled) * scale, dim=1, keepdim=True)
+            penalty = torch.where(
+                norm <= self.delta_mm, 0.5 * norm.square(),
+                self.delta_mm * (norm - 0.5 * self.delta_mm),
+            )
+            numerator = torch.where(valid, penalty, 0).flatten(1).sum(1)
+            count = valid.flatten(1).sum(1)
+            losses.append((numerator / count.clamp_min(1)).mean())
+        return (losses[0] + losses[1]) / 2
+
+
 class MissingCorrespondencesLoss(nn.Module):
     def __init__(self, transformer):
         super(MissingCorrespondencesLoss, self).__init__()
@@ -1108,6 +1379,7 @@ class LossFactory(object):
         "EncodedLabelDistance": EncodedLabelDistanceLoss,
         "NCC2": NCCLoss2,
         "LNCC": LNCCLoss,
+        "LocalNCC": LocalNCCLoss,
         "BendingEnergy": BendingEnergyLoss,
         "GradLoss": GradLoss,
         "Dummy": DummyLoss,
@@ -1116,6 +1388,8 @@ class LossFactory(object):
         "MultiClassMultiChannelDiceCalculator": MultiClassMultiChannelDiceCalculator,
         "GeneralDice": GeneralizedDiceLoss,
         "MissingCorrespondences": MissingCorrespondencesLoss,
+        "ForegroundInverseConsistency": ForegroundInverseConsistencyLoss,
         "JacobianLoss": JacobianLoss,
+        "ForegroundJacobianLowerBound": ForegroundJacobianLowerBoundLoss,
         "VolumePreservationLoss": VolumePreservationLoss,
     }
