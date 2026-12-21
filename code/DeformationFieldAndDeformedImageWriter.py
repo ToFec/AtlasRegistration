@@ -8,6 +8,7 @@ from pytorch_lightning.callbacks import Callback
 import os
 
 from imageTransformation import Transformation
+from inferenceBatch import select_inference_cases
 import atlas_utils
 import torchio as tio
 import torch
@@ -80,6 +81,11 @@ class DeformationFieldAndDeformedImageWriter(Callback):
         batch_idx,
         dataloader_idx,
     ):
+        if len(prediction) == 4:
+            accepted = prediction[3]
+            if not accepted:
+                return
+            batch = select_inference_cases(batch, accepted)
         images, meshes, labels = pl_module.prepare_batch(batch)
 
         atlasImages = pl_module.getInputAtlasImage(meshes.shape[0])

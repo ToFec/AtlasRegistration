@@ -4,6 +4,7 @@ Created on Apr 28, 2023
 @author: fechter
 """
 from ImageLogger import ImageLogger
+import logging
 
 
 import torchio as tio
@@ -125,8 +126,21 @@ class AtlasModule(pl.LightningModule):
 
     def infer_batch(self, images, atlasImages):
         atlasAndImages = torch.cat((atlasImages, images), 1)
-        pos_flow, neg_flow = self.net(atlasAndImages)
-        return pos_flow, neg_flow
+        return self.net(atlasAndImages)
+
+    def _infer_evaluation_batch(self, images, meshes, batch):
+        networkImageToRegInput, networkAtlasInput = self._createNetworkInput(images, meshes)
+        result = self.infer_batch(networkImageToRegInput, networkAtlasInput)
+        if len(result) == 2:
+            return (*result, None)
+        pos_flow, neg_flow, accepted = result
+        if len(accepted) == len(images):
+            return pos_flow, neg_flow, None
+        accepted_set = set(accepted)
+        for index, case in enumerate(batch["imagePath"]):
+            if index not in accepted_set:
+                logging.warning("Velocity repair found no passing candidate for %s; skipping case", case)
+        return pos_flow, neg_flow, accepted
 
     def gatherInfoOfTrainingValidationStep(self, pos_flow, neg_flow, images, meshes, labels):
         self.criterion.calculateLoss(
@@ -171,9 +185,10 @@ class AtlasModule(pl.LightningModule):
 
     def predict_step(self, batch, batch_idx, dataloader_idx=0):
         images, meshes, _ = self.prepare_batch(batch)
-        networkImageToRegInput, networkAtlasInput = self._createNetworkInput(images, meshes)
-        pos_flow, neg_flow = self.infer_batch(networkImageToRegInput, networkAtlasInput)
-        return pos_flow, neg_flow
+        pos_flow, neg_flow, accepted = self._infer_evaluation_batch(images, meshes, batch)
+        if accepted is None:
+            return pos_flow, neg_flow
+        return pos_flow, neg_flow, None, accepted
 
     def validation_step(self, batch, batch_idx):
         images, meshes, labels = self.prepare_batch(batch)
@@ -218,12 +233,19 @@ class AtlasModule(pl.LightningModule):
 
     def test_step(self, batch, batch_idx):
         images, meshes, labels = self.prepare_batch(batch)
-        networkImageToRegInput, networkAtlasInput = self._createNetworkInput(images, meshes)
-        pos_flow, neg_flow = self.infer_batch(networkImageToRegInput, networkAtlasInput)
+        pos_flow, neg_flow, accepted = self._infer_evaluation_batch(images, meshes, batch)
+        if accepted is not None:
+            if not accepted:
+                return pos_flow, neg_flow, None, accepted
+            images = [images[index] for index in accepted]
+            meshes = meshes[accepted]
+            labels = [labels[index] for index in accepted]
         stepInfo = self.gatherInfoOfTrainingValidationStep(pos_flow, neg_flow, images, meshes, labels)
 
         for lossName in stepInfo.keys():
-            self.log(f"test_{lossName}", stepInfo[lossName])
+            self.log(f"test_{lossName}", stepInfo[lossName], batch_size=len(images))
+        if accepted is not None:
+            return pos_flow, neg_flow, stepInfo, accepted
         return pos_flow, neg_flow, stepInfo
 
     def epochEndLogging(self, outputs, trainValString):

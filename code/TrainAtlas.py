@@ -183,16 +183,25 @@ def getModelAndData(config, stageType):
 
     network = model.net
     integration_steps = config.getParam("scalingAndSquaringIterations")
+    velocity_repair = config.getParams().get("velocityRepair", False)
+    integrator = getattr(network, "scaleAndSquare", None)
+    if not isinstance(velocity_repair, bool):
+        raise ValueError("velocityRepair must be true or false")
+    if integrator is None and (integration_steps is not None or velocity_repair):
+        raise ValueError("Loaded network does not support scaling-and-squaring")
     if integration_steps is not None:
-        integrator = getattr(network, "scaleAndSquare", None)
-        if integrator is None:
-            raise ValueError("Loaded network does not support scaling-and-squaring")
         previous_steps = integrator.num_steps
         integrator.set_num_steps(integration_steps)
         logging.info(
             "Inference scaling-and-squaring steps: %s -> %s",
             previous_steps, integrator.num_steps,
         )
+    if velocity_repair:
+        options = config.getParams().get("velocityRepairOptions", {})
+        if not isinstance(options, dict):
+            raise ValueError("velocityRepairOptions must be an object")
+        integrator.set_velocity_repair(True, **options)
+        logging.info("Inference velocity repair enabled")
     newShape = network.getShapeForModel(config.getParam("registrationGridsize"))
     config.setParam("registrationGridsize", newShape.tolist())
 

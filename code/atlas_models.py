@@ -1,3 +1,6 @@
+import logging
+import math
+
 import torch.nn as nn
 import torch
 import torch.nn.functional as F
@@ -14,6 +17,7 @@ class ScalingAndSquaring(nn.Module):
         super(ScalingAndSquaring, self).__init__()
         self.set_num_steps(num_steps)
         self.bilinear = imageTransformation.Transformation()
+        self.velocity_repair = None
 
     def set_num_steps(self, num_steps):
         """Update the composition count and initial velocity scale together."""
@@ -22,7 +26,41 @@ class ScalingAndSquaring(nn.Module):
         self.num_steps = num_steps
         self.scale = 2.0 ** (-num_steps)
 
+    def set_velocity_repair(self, enabled, *, min_determinant=0.0001,
+                            retry_scales=(0.9, 0.8, 0.7, 0.6, 0.5),
+                            strategy="global_scale", smoothing_sigmas=(0.75, 1.5, 2.5),
+                            mask_radius=2, max_iterations=8):
+        if not isinstance(enabled, bool):
+            raise ValueError("velocityRepair must be true or false")
+        if not enabled:
+            self.velocity_repair = None
+            return
+        if type(min_determinant) not in (int, float) or not 0 < min_determinant < 1:
+            raise ValueError("velocityRepairOptions.min_determinant must be in (0, 1)")
+        if strategy not in ("global_scale", "local_smoothing", "local_then_global"):
+            raise ValueError("velocityRepairOptions.strategy must be global_scale, local_smoothing, or local_then_global")
+        if (not isinstance(retry_scales, (list, tuple)) or not retry_scales
+                or any(type(scale) not in (int, float) or not 0 < scale < 1 for scale in retry_scales)
+                or any(first <= second for first, second in zip(retry_scales, retry_scales[1:]))):
+            raise ValueError("velocityRepairOptions.retry_scales must be decreasing values in (0, 1)")
+        if (not isinstance(smoothing_sigmas, (list, tuple)) or not smoothing_sigmas
+                or any(type(sigma) not in (int, float) or not 0 < sigma < math.inf for sigma in smoothing_sigmas)
+                or any(first >= second for first, second in zip(smoothing_sigmas, smoothing_sigmas[1:]))):
+            raise ValueError("velocityRepairOptions.smoothing_sigmas must be increasing positive finite values")
+        if type(mask_radius) is not int or mask_radius < 1:
+            raise ValueError("velocityRepairOptions.mask_radius must be a positive integer")
+        if type(max_iterations) is not int or max_iterations < 1:
+            raise ValueError("velocityRepairOptions.max_iterations must be a positive integer")
+        self.velocity_repair = dict(min_determinant=min_determinant, retry_scales=tuple(retry_scales),
+                                    strategy=strategy, smoothing_sigmas=tuple(smoothing_sigmas),
+                                    mask_radius=mask_radius, max_iterations=max_iterations)
+
     def forward(self, flow):
+        if not self.training and self.velocity_repair is not None:
+            return self._integrate_with_repair(flow)
+        return self._integrate(flow)
+
+    def _integrate(self, flow):
         pos_flow = flow * self.scale
         neg_flow = -flow * self.scale
         for _ in range(self.num_steps):
@@ -34,6 +72,82 @@ class ScalingAndSquaring(nn.Module):
             neg_flow = neg_flow_1 + neg_flow
 
         return pos_flow, neg_flow
+
+    @staticmethod
+    def _gaussian_smooth(field, sigma):
+        radius = math.ceil(3 * sigma)
+        offsets = torch.arange(-radius, radius + 1, dtype=field.dtype, device=field.device)
+        kernel = torch.exp(-0.5 * (offsets / sigma).square())
+        kernel = kernel / kernel.sum()
+        channels = field.shape[1]
+        for axis in range(3):
+            shape = [1, 1, 1]
+            shape[axis] = kernel.numel()
+            weights = kernel.reshape(1, 1, *shape).expand(channels, 1, *shape).contiguous()
+            padding = [0] * 6
+            padding[2 * (2 - axis):2 * (2 - axis) + 2] = [radius, radius]
+            field = F.conv3d(F.pad(field, padding, mode="replicate"), weights, groups=channels)
+        return field
+
+    def _smooth_around_violations(self, velocity, failed, sigma):
+        radius = self.velocity_repair["mask_radius"]
+        expanded = F.max_pool3d(failed.to(velocity.dtype), 2 * radius + 1, stride=1, padding=radius)
+        blend = self._gaussian_smooth(expanded, 1.0).clamp_(0, 1)
+        return velocity.lerp(self._gaussian_smooth(velocity, sigma), blend)
+
+    def _repair_case(self, velocity, failed, failed_voxels):
+        options = self.velocity_repair
+        strategy = options["strategy"]
+        if strategy != "global_scale":
+            sigmas = options["smoothing_sigmas"]
+            candidate = velocity
+            for iteration in range(options["max_iterations"]):
+                sigma = sigmas[min(iteration, len(sigmas) - 1)]
+                candidate = self._smooth_around_violations(candidate, failed, sigma)
+                positive, negative = self._integrate(candidate)
+                failed = failed_voxels(positive, negative)
+                if not failed.any():
+                    return positive, negative, f"local smoothing sigma {sigma:g} voxels after {iteration + 1} pass(es)"
+        if strategy != "local_smoothing":
+            for scale in options["retry_scales"]:
+                positive, negative = self._integrate(velocity * scale)
+                if not failed_voxels(positive, negative).any():
+                    return positive, negative, f"scale {scale:g}"
+        return None
+
+    @torch.no_grad()
+    def _integrate_with_repair(self, flow):
+        min_determinant = self.velocity_repair["min_determinant"]
+        if min(flow.shape[2:]) < 3:
+            raise ValueError("Velocity repair needs at least three voxels along each axis")
+        spacing = tuple(2.0 / (size - 1) for size in flow.shape[2:])
+
+        def violations(displacement):
+            determinant = jacobianDeterminant(displacement, spacing)
+            return (~torch.isfinite(displacement).all(dim=1, keepdim=True)
+                    | ~torch.isfinite(determinant) | (determinant < min_determinant))
+
+        def failed_voxels(positive, negative):
+            return violations(positive) | violations(negative)
+
+        pos_flow, neg_flow = self._integrate(flow)
+        accepted = []
+        for case_index in range(flow.shape[0]):
+            case = slice(case_index, case_index + 1)
+            failed = failed_voxels(pos_flow[case], neg_flow[case])
+            if not failed.any():
+                accepted.append(case_index)
+                continue
+            if not torch.isfinite(flow[case]).all():
+                continue
+            repaired = self._repair_case(flow[case], failed, failed_voxels)
+            if repaired is not None:
+                pos_flow[case], neg_flow[case], description = repaired
+                accepted.append(case_index)
+                logging.warning("Velocity repair accepted %s for batch item %d", description, case_index)
+        if len(accepted) == flow.shape[0]:
+            return pos_flow, neg_flow, accepted
+        return pos_flow[accepted], neg_flow[accepted], accepted
 
 
 dim = 3
@@ -228,9 +342,7 @@ class SVF_resid(nn.Module):
         output = self.up_path_2_3(u2_2)
 
         flow = self.up_path_1_2(self.up_path_1_1(output))
-        pos_flow, neg_flow = self.scaleAndSquare(flow)
-
-        return pos_flow, neg_flow
+        return self.scaleAndSquare(flow)
 
 
 class UNet(nn.Module):
@@ -344,9 +456,7 @@ class UNet(nn.Module):
 
         x = torch.stack(outputFields)
         flow = torch.sum(x, dim=0)
-
-        pos_flow, neg_flow = self.scaleAndSquare(flow)
-        return pos_flow, neg_flow
+        return self.scaleAndSquare(flow)
 
     def reset_params(self):
         for _, m in enumerate(self.modules()):

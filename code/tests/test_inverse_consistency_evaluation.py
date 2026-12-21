@@ -6,7 +6,7 @@ import sys
 from tempfile import TemporaryDirectory
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -15,6 +15,7 @@ import torch
 code_path = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(code_path))
 from imageTransformation import Transformation
+from inferenceBatch import select_inference_cases
 
 
 tree = ast.parse((code_path / "PredictionEvaluationWriter.py").read_text())
@@ -22,6 +23,7 @@ definition = next(node for node in tree.body if isinstance(node, ast.ClassDef))
 namespace = {
     "Callback": object, "torch": torch, "np": np, "os": os, "csv": csv,
     "Transformation": Transformation,
+    "select_inference_cases": select_inference_cases,
     "atlas_utils": types.SimpleNamespace(jacobianDeterminant=lambda flow, spacing: torch.ones_like(flow[:, :1])),
     "sitk": types.SimpleNamespace(ReadImage=Mock(return_value=None), sitkInt64=0),
     "tio": types.SimpleNamespace(LabelMap=types.SimpleNamespace(from_sitk=Mock()), DATA="data"),
@@ -128,21 +130,42 @@ class InverseConsistencyEvaluationTests(unittest.TestCase):
         self.writer.csvDelimiter = ";"
         namespace["tio"].LabelMap.from_sitk.return_value = types.SimpleNamespace(data=labels[0])
         model = types.SimpleNamespace(
-            prepare_batch=lambda batch: (None, identity, None),
+            prepare_batch=lambda batch: (None, batch["samplingMesh"], None),
             getInputAtlasImage=lambda count: labels,
             getInputAtlasMesh=lambda count: identity,
         )
-        batch = {"labelPath": ["label.nrrd"], "imagePath": ["case.nrrd"]}
+        batch = {"labelPath": ["label.nrrd"], "imagePath": ["case.nrrd"], "samplingMesh": identity}
         self.writer.on_test_batch_end(None, model, (self.flow, self.flow), batch, 0)
+        negative_jacobian = torch.ones_like(labels)
+        negative_jacobian.flatten()[:3] = torch.tensor([-0.25, -0.75, 0.0])
+        positive_jacobian = torch.ones_like(labels)
+        positive_jacobian.flatten()[0] = -2.0
+        mixed_batch = {
+            "imagePath": ["skipped.nrrd", "accepted.nrrd"], "labelPath": ["not-read.nrrd", "label.nrrd"],
+            "samplingMesh": torch.cat((torch.zeros_like(identity), identity)),
+            "image": [None, None], "label": [None, None],
+        }
+        with patch.object(namespace["atlas_utils"], "jacobianDeterminant",
+                          side_effect=[negative_jacobian, positive_jacobian]), patch.object(
+                              namespace["sitk"], "ReadImage", return_value=None) as read_label:
+            self.writer.on_test_batch_end(None, model, (self.flow, self.flow, None, [1]), mixed_batch, 1)
+            self.writer.on_predict_batch_end(None, model, (self.flow[:0], self.flow[:0], None, []), mixed_batch, 2, 0)
+            read_label.assert_called_once_with("label.nrrd", 0)
         with TemporaryDirectory() as directory:
             self.writer.output_dir = directory
             self.writer.on_test_epoch_end(None, model)
             with open(Path(directory) / "EvaluationFigures.csv", newline="") as handle:
-                header, row = list(csv.reader(handle, delimiter=";"))
+                header, row, folded_row = list(csv.reader(handle, delimiter=";"))
         index = header.index("Atlas To Img FoF") + 1
         self.assertEqual(header[index:index + 8], Writer.inverseConsistencyColumns)
-        self.assertEqual(header[index + 8:], Writer.foregroundInverseConsistencyColumns)
+        self.assertEqual(header[index + 8:-2], Writer.foregroundInverseConsistencyColumns)
+        self.assertEqual(header[-2:], ["Img To Atlas Mean -detJ (Folded)", "Atlas To Img Mean -detJ (Folded)"])
         self.assertEqual(len(header), len(row))
+        self.assertEqual(len(header), len(folded_row))
+        self.assertEqual(folded_row[0], "accepted.nrrd")
+        self.assertTrue(all(np.isnan(float(value)) for value in row[-2:]))
+        self.assertEqual([float(value) for value in folded_row[-2:]], [0.5, 2.0])
+        np.testing.assert_allclose([float(value) for value in folded_row[index - 2:index]], [2 / 210, 1 / 210])
         np.testing.assert_allclose([float(value) for value in row[index:index + 8]], [0, 0, 0, 1] * 2)
         for start in (index + 8, index + 19):
             np.testing.assert_allclose([float(value) for value in row[start:start + 5]], [0, 0, 0, 1, 210])

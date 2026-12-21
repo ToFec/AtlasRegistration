@@ -7,6 +7,7 @@ from pytorch_lightning.callbacks import Callback
 import os
 
 from imageTransformation import Transformation
+from inferenceBatch import select_inference_cases
 import atlas_utils
 import torchio as tio
 import torch
@@ -183,6 +184,11 @@ class PredictionEvaluationWriter(Callback):
                     writer.writerow(lineToWrite)
 
     def write_on_batch_end(self, trainer, pl_module, prediction, batch_indices, batch, batch_idx, dataloader_idx):
+        if len(prediction) == 4:
+            accepted = prediction[3]
+            if not accepted:
+                return
+            batch = select_inference_cases(batch, accepted)
         _, meshes, _ = pl_module.prepare_batch(batch)
 
         atlasImages = pl_module.getInputAtlasImage(meshes.shape[0])
@@ -250,12 +256,16 @@ class PredictionEvaluationWriter(Callback):
 
             jacobiDetNegFlow = atlas_utils.jacobianDeterminant(neg_flow[i, None, ...], flowFieldSpacing)
 
-            fractionOfFoldingsNegFlow = torch.sum(jacobiDetNegFlow < 0) / jacobiDetNegFlow.numel()
+            foldedNegFlow = jacobiDetNegFlow < 0
+            fractionOfFoldingsNegFlow = foldedNegFlow.sum() / jacobiDetNegFlow.numel()
+            meanFoldDepthNegFlow = -jacobiDetNegFlow[foldedNegFlow].mean()
 
             jacobiDetPosFlow = atlas_utils.jacobianDeterminant(
                 pos_flow[i, None, ...], flowFieldSpacing
             )  # Atlas to Image DefField
-            fractionOfFoldingsPosFlow = torch.sum(jacobiDetPosFlow < 0) / jacobiDetPosFlow.numel()
+            foldedPosFlow = jacobiDetPosFlow < 0
+            fractionOfFoldingsPosFlow = foldedPosFlow.sum() / jacobiDetPosFlow.numel()
+            meanFoldDepthPosFlow = -jacobiDetPosFlow[foldedPosFlow].mean()
 
             result = (
                 [
@@ -275,6 +285,7 @@ class PredictionEvaluationWriter(Callback):
                     foregrounds=(sampledLabels[i, None, ...] > 0, atlasLabels[i, None, ...] > 0),
                     jacobians=(jacobiDetPosFlow, jacobiDetNegFlow),
                 )]
+                + [str(meanFoldDepthNegFlow.item()), str(meanFoldDepthPosFlow.item())]
             )
 
             if self.header is None:
@@ -286,6 +297,7 @@ class PredictionEvaluationWriter(Callback):
                     + ["Img To Atlas FoF", "Atlas To Img FoF"]
                     + self.inverseConsistencyColumns
                     + self.foregroundInverseConsistencyColumns
+                    + ["Img To Atlas Mean -detJ (Folded)", "Atlas To Img Mean -detJ (Folded)"]
                 )
 
             self.finalResultList.append(result)
